@@ -1,0 +1,27 @@
+# Start:  mkdir -p data && docker compose up -d --build
+# Logs:   docker compose logs -f
+#
+# Create ./data yourself before the first start. If Docker creates it, it
+# will be owned by root and the collectors (uid 1000) cannot write to it.
+
+x-collector: &collector
+  image: t-minus-collector:latest
+  build: .
+  env_file: .env
+  volumes:
+    - ./data:/app/data
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  vehicles:
+    <<: *collector
+    command: ["--stream", "vehicles"]
+
+  alerts:
+    <<: *collector
+    command: ["--stream", "alerts"]
