@@ -105,6 +105,7 @@ class Visit:
         self.before_stopped = before if self.stopped else None
         self.arrival = "pending"        # pending, emitted, unknown
         self.pos: int | None = None     # rule 12: place in the vehicle's visit history
+        self.index: int | None = None   # rule 12: visit_index, set by its first event
 
     @property
     def stop_id(self) -> str:
@@ -211,7 +212,8 @@ class VehicleTracker:
         self.counts = _Counts()
         self._seen: set[str] = set()
         self._gone_reason: dict[str, str] = {}
-        self._emitted: dict[tuple, tuple[int, int, StopEvent]] = {}
+        self._emitted: dict[tuple, StopEvent] = {}
+        self._numbered: dict[tuple[str, str | None, str], tuple[int, int]] = {}
         self._suppressed: list[tuple[str, StopEvent, StopEvent]] = []
         self._history: dict[str, list[str]] = {}   # stop_ids of confirmed visits, per vehicle
         self._cutoff_observed: set[str] = set()
@@ -491,27 +493,34 @@ class VehicleTracker:
     def _emit(self, event_type: str, visit: Visit, attrs: Observation, *, at: Observation,
               prev: Observation | None, inferred: bool) -> None:
         """Rule 12: events are unique on (vehicle, trip, stop_id, event_type,
-        visit_index) within the service day. A second event for the same
-        (vehicle, trip, stop_id, event_type) is a revisit, kept with the next
-        visit_index, if the vehicle was confirmed at REVISIT_MIN_STOPS or more
-        other stops in between (a round trip that keeps its trip id).
-        Otherwise it is a repeat of the same visit (a long flip): suppressed,
-        and counted by the cause of its visit's chain (how that chain
-        started)."""
-        key = (attrs.vehicle_id, attrs.trip_id, visit.stop_id, event_type)
-        index = 0
-        earlier = self._emitted.get(key)
-        if earlier is not None:
-            index, pos, kept = earlier
-            between = set(self._history[attrs.vehicle_id][pos + 1:visit.pos]) - {visit.stop_id}
-            if len(between) < REVISIT_MIN_STOPS:
-                self._suppressed.append((visit.origin, kept, self._event(
-                    event_type, visit, attrs, at, prev, inferred, index)))
-                return
-            index += 1
-            self.counts.other["revisits"] += 1
-        ev = self._event(event_type, visit, attrs, at, prev, inferred, index)
-        self._emitted[key] = (index, visit.pos, ev)
+        visit_index) within the service day. A visit gets its visit_index
+        from its first event: 0 the first time the vehicle is at this stop on
+        this trip; one more than last time if the vehicle was confirmed at
+        REVISIT_MIN_STOPS or more other stops since (a round trip that keeps
+        its trip id); otherwise the same as last time, so a second event of
+        the same type is a repeat (a long flip). Repeats are suppressed and
+        counted by the cause of their visit's chain (how that chain
+        started). Both events of a visit share its visit_index."""
+        trip_key = (attrs.vehicle_id, attrs.trip_id, visit.stop_id)
+        if visit.index is None:
+            last = self._numbered.get(trip_key)
+            if last is None:
+                visit.index = 0
+            else:
+                index, pos = last
+                between = set(self._history[attrs.vehicle_id][pos + 1:visit.pos]) - {visit.stop_id}
+                if len(between) >= REVISIT_MIN_STOPS:
+                    index += 1
+                    self.counts.other["revisits"] += 1
+                visit.index = index
+        self._numbered[trip_key] = (visit.index, visit.pos)
+        ev = self._event(event_type, visit, attrs, at, prev, inferred, visit.index)
+        key = trip_key + (event_type, visit.index)
+        kept = self._emitted.get(key)
+        if kept is not None:
+            self._suppressed.append((visit.origin, kept, ev))
+            return
+        self._emitted[key] = ev
         self.events.append(ev)
         self.counts.events[event_type + ("_inferred" if inferred else "")] += 1
         if self.cutoff_from is not None and ev.received_at >= self.cutoff_from:

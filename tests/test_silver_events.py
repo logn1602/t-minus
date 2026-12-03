@@ -244,6 +244,24 @@ def test_rule12_a_round_trip_on_the_same_trip_id_is_a_new_visit():
     assert q["chain_breaks"] == {"sequence_not_up": 1}
 
 
+def test_rule12_both_events_of_a_revisit_share_its_visit_index():
+    # The first visit to s10 has no arrival (first seen STOPPED_AT), only a
+    # departure. The revisit has both, and both must be visit_index 1.
+    f = Feed("aaaaaaaa", MON)
+    f.reset(0, v(f, "STOPPED_AT", 10, 0))
+    f.update(10, v(f, "IN_TRANSIT_TO", 20, 10))
+    f.update(20, v(f, "IN_TRANSIT_TO", 30, 20))
+    f.update(90, v(f, "STOPPED_AT", 30, 90))
+    f.update(100, v(f, "IN_TRANSIT_TO", 5, 100, stop="s10"))   # back toward s10, same trip id
+    f.update(110, v(f, "STOPPED_AT", 5, 110, stop="s10"))
+    f.update(170, v(f, "STOPPED_AT", 5, 170, stop="s10"))
+    f.update(180, v(f, "IN_TRANSIT_TO", 6, 180, stop="s20"))
+    f.update(250, v(f, "STOPPED_AT", 6, 250, stop="s20"))
+    events, _ = track(f)
+    s10 = [(e.event_type, e.visit_index, secs(e.event_time)) for e in events if e.stop_id == "s10"]
+    assert s10 == [("departure", 0, 10), ("arrival", 1, 110), ("departure", 1, 180)]
+
+
 # ---------------------------------------------------------------- rule 7: chain breaks
 
 def test_rule7_trip_change_between_stops_breaks_the_chain():
