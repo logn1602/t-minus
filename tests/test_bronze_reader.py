@@ -19,38 +19,38 @@ def read(root, day):
 
 # ---------------------------------------------------------------- rule 11: service days
 
-def test_service_window_is_03_to_03_boston_in_utc():
-    assert service_window(date(2026, 11, 30)) == (utc(2026, 11, 30, 8), utc(2026, 12, 1, 8))
+def test_service_window_is_04_to_04_boston_in_utc():
+    assert service_window(date(2026, 11, 30)) == (utc(2026, 11, 30, 9), utc(2026, 12, 1, 9))
 
 
 def test_service_window_on_dst_days():
     start, end = service_window(date(2026, 3, 7))     # clocks go forward overnight
-    assert (start, end - start) == (utc(2026, 3, 7, 8), timedelta(hours=23))
+    assert (start, end - start) == (utc(2026, 3, 7, 9), timedelta(hours=23))
     start, end = service_window(date(2026, 10, 31))   # clocks go back overnight
-    assert (start, end - start) == (utc(2026, 10, 31, 7), timedelta(hours=25))
+    assert (start, end - start) == (utc(2026, 10, 31, 8), timedelta(hours=25))
 
 
 def test_service_date_of_puts_late_night_on_the_previous_day():
-    assert service_date_of(utc(2026, 11, 30, 7, 59, 59)) == date(2026, 11, 29)  # 02:59 Boston
-    assert service_date_of(utc(2026, 11, 30, 8)) == date(2026, 11, 30)
+    assert service_date_of(utc(2026, 11, 30, 8, 59, 59)) == date(2026, 11, 29)  # 03:59 Boston
+    assert service_date_of(utc(2026, 11, 30, 9)) == date(2026, 11, 30)
 
 
 def test_service_dates_in_lists_days_with_any_hour(tmp_path):
-    f = Feed("aaaaaaaa", utc(2026, 11, 30, 7, 30))
-    write_part(tmp_path, utc(2026, 11, 30, 7), "part-0", f.remove(0, "v1").lines)
-    write_part(tmp_path, utc(2026, 11, 30, 8), "part-1", f.remove(1800, "v1").lines)
+    f = Feed("aaaaaaaa", utc(2026, 11, 30, 8, 30))
+    write_part(tmp_path, utc(2026, 11, 30, 8), "part-0", f.remove(0, "v1").lines)
+    write_part(tmp_path, utc(2026, 11, 30, 9), "part-1", f.remove(1800, "v1").lines)
     assert service_dates_in(tmp_path) == [date(2026, 11, 29), date(2026, 11, 30)]
 
 
 # ---------------------------------------------------------------- rule 1: reading
 
 def test_window_edges(tmp_path):
-    f = Feed("aaaaaaaa", utc(2026, 11, 30, 7, 59, 59))
-    f.remove(0, "v1")                                  # 02:59:59 Boston: the 29th
-    write_part(tmp_path, utc(2026, 11, 30, 7), "part-0", f.lines)
-    f.lines = []
-    f.remove(1, "v1")                                  # 03:00:00 Boston: the 30th
+    f = Feed("aaaaaaaa", utc(2026, 11, 30, 8, 59, 59))
+    f.remove(0, "v1")                                  # 03:59:59 Boston: the 29th
     write_part(tmp_path, utc(2026, 11, 30, 8), "part-0", f.lines)
+    f.lines = []
+    f.remove(1, "v1")                                  # 04:00:00 Boston: the 30th
+    write_part(tmp_path, utc(2026, 11, 30, 9), "part-0", f.lines)
 
     assert read(tmp_path, date(2026, 11, 29))[0] == [("aaaaaaaa", 0)]
     assert read(tmp_path, date(2026, 11, 30))[0] == [("aaaaaaaa", 1)]

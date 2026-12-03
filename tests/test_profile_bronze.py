@@ -53,8 +53,8 @@ def test_reads_gz_and_open_files_and_counts_bad_lines(tmp_path):
 def test_service_dates_and_day_types():
     con = connect()
     rows = con.execute("""
-        SELECT service_date(TIMESTAMPTZ '2026-11-29 07:30:00+00'),  -- 02:30 Sun in Boston
-               service_date(TIMESTAMPTZ '2026-11-29 08:30:00+00'),  -- 03:30 Sun
+        SELECT service_date(TIMESTAMPTZ '2026-11-29 08:30:00+00'),  -- 03:30 Sun in Boston
+               service_date(TIMESTAMPTZ '2026-11-29 09:30:00+00'),  -- 04:30 Sun
                service_date(TIMESTAMPTZ '2026-12-01 00:30:00+00'),  -- 19:30 Mon
                day_type(DATE '2026-11-26'), day_type(DATE '2026-11-29'),
                day_type(DATE '2026-11-30'), day_group(DATE '2026-11-27')

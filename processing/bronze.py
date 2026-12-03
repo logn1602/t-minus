@@ -18,8 +18,10 @@ from zoneinfo import ZoneInfo
 
 LOCAL_TZ = "America/New_York"
 # Trains run past midnight, so 01:30 belongs to the previous service day.
-# 03:00 local is after the last trains and before the first ones.
-SERVICE_DAY_START_HOUR = 3
+# 04:00 local: weekend late-night service has run to 02:45 and the first
+# trains start about 04:45 (NOTES.md, 2026-12-03). It also falls just after
+# the feed's nightly empty reset at 03:59.
+SERVICE_DAY_START_HOUR = 4
 
 _LOCAL = ZoneInfo(LOCAL_TZ)
 
@@ -40,8 +42,8 @@ def find_files(root: Path, stream: str = "vehicles") -> tuple[list[str], list[st
 # ---------------------------------------------------------------- service days
 
 def service_window(service_date: date) -> tuple[datetime, datetime]:
-    """Rule 11: service date D covers received_at in [03:00 Boston on D,
-    03:00 Boston on D+1), returned in UTC. DST days are 23 or 25 hours."""
+    """Rule 11: service date D covers received_at in [04:00 Boston on D,
+    04:00 Boston on D+1), returned in UTC. DST days are 23 or 25 hours."""
     start = datetime.combine(service_date, time(SERVICE_DAY_START_HOUR), _LOCAL)
     end = datetime.combine(service_date + timedelta(days=1), time(SERVICE_DAY_START_HOUR), _LOCAL)
     return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
@@ -69,7 +71,7 @@ def service_dates_in(root: Path, stream: str = "vehicles") -> list[date]:
     files, _ = find_files(root, stream)
     hours = {h for h in map(_partition_hour, files) if h is not None}
     # An hour partition starts and ends inside one service day, because
-    # the day boundary (03:00 local) always falls on a whole UTC hour.
+    # the day boundary (04:00 local) always falls on a whole UTC hour.
     return sorted({service_date_of(h) for h in hours})
 
 

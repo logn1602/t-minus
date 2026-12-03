@@ -433,21 +433,21 @@ def test_rule10_reconnect_continues_listed_vehicles_and_drops_the_rest():
 # ---------------------------------------------------------------- rule 11: cutoff counters
 
 def test_rule11_cutoff_counts_what_is_live_in_the_last_hour():
-    end = datetime(2026, 12, 1, 8, tzinfo=timezone.utc)            # 03:00 Boston on 12-01
+    end = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)            # 04:00 Boston on 12-01
     early = Feed("aaaaaaaa", end - timedelta(hours=2))
     early.reset(0, early.v("v4", "STOPPED_AT", 10, 0))              # only seen before the hour
-    late = Feed("aaaaaaaa", end - timedelta(minutes=20))            # 02:40 Boston
+    late = Feed("aaaaaaaa", end - timedelta(minutes=20))            # 03:40 Boston
     late.seq = early.seq
     late.update(0, late.v("v2", "STOPPED_AT", 99, 0))                # parked
     late.update(1, late.v("v3", "STOPPED_AT", 10, 1))
     late.update(100, late.v("v3", "IN_TRANSIT_TO", 20, 100))
     late.update(200, late.v("v3", "IN_TRANSIT_TO", 30, 200))        # confirms s20: one event
     late.update(300, late.v("v1", "STOPPED_AT", 10, 300))
-    late.update(600, late.v("v1", "IN_TRANSIT_TO", 20, 600))        # 02:50 Boston, still moving
+    late.update(600, late.v("v1", "IN_TRANSIT_TO", 20, 600))        # 03:50 Boston, still moving
     events, q = track(early, late, window_end=end)
     assert len(events) == 1
     assert q["cutoff"] == {
-        "from": "2026-12-01T07:00:00+00:00", "to": "2026-12-01T08:00:00+00:00",
+        "from": "2026-12-01T08:00:00+00:00", "to": "2026-12-01T09:00:00+00:00",
         "vehicles_observed": 3, "tracked_at_cutoff": 3, "changed_stop": 2, "events": 1,
-        "candidates_discarded": 2, "last_event_at": "2026-12-01T07:41:40+00:00",
+        "candidates_discarded": 2, "last_event_at": "2026-12-01T08:41:40+00:00",
     }

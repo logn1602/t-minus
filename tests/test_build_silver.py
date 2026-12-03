@@ -65,7 +65,7 @@ def test_quality_file(tmp_path):
     build_day(tmp_path / "bronze", tmp_path / "silver", DAY)
     q = quality(tmp_path / "silver")
     assert q["complete"] is True
-    assert q["window"] == {"start": "2026-11-30T08:00:00+00:00", "end": "2026-12-01T08:00:00+00:00"}
+    assert q["window"] == {"start": "2026-11-30T09:00:00+00:00", "end": "2026-12-01T09:00:00+00:00"}
     assert (q["read"]["files"], q["read"]["events"], q["read"]["malformed"]) == (1, 6, 0)
     assert q["events"] == {"arrival": 2, "arrival_inferred": 1, "departure": 2}
     assert q["suppressed"] == {"n": 0, "by_cause": {}}
