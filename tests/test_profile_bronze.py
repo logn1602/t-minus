@@ -1,75 +1,10 @@
-import gzip
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import pytest
 
 from scripts.profile_bronze import connect, find_files, profile, render
-
-SUN = datetime(2026, 11, 29, 14, 0, tzinfo=timezone.utc)  # 09:00 Boston, weekend
-MON = datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)  # 09:00 Boston, weekday
-BOSTON_WINTER = timezone(timedelta(hours=-5))
-
-
-class Feed:
-    """Bronze lines for one connection, built in order. Times are seconds
-    after the feed's start; updated_at is given the same way."""
-
-    def __init__(self, conn, start):
-        self.conn, self.t0, self.seq, self.lines = conn, start, 0, []
-
-    def at(self, s):
-        return self.t0 + timedelta(seconds=s)
-
-    def v(self, vid, status, stop_seq, ua, trip="t1", route="Red", direction=0,
-          stop=None, revenue="REVENUE"):
-        if stop is None and stop_seq is not None:
-            stop = f"s{stop_seq}"
-        return {
-            "attributes": {
-                "current_status": status, "current_stop_sequence": stop_seq,
-                "direction_id": direction, "revenue": revenue, "carriages": [],
-                "updated_at": self.at(ua).astimezone(BOSTON_WINTER).isoformat(),
-            },
-            "id": vid,
-            "relationships": {
-                "route": {"data": {"id": route, "type": "route"}},
-                "stop": {"data": {"id": stop, "type": "stop"} if stop else None},
-                "trip": {"data": {"id": trip, "type": "trip"}},
-            },
-            "type": "vehicle",
-        }
-
-    def emit(self, s, event, data):
-        self.lines.append(json.dumps({
-            "received_at": self.at(s).isoformat(), "stream": "vehicles",
-            "conn": self.conn, "seq": self.seq, "event": event, "data": data,
-        }))
-        self.seq += 1
-        return self
-
-    def reset(self, s, *vehicles):
-        return self.emit(s, "reset", list(vehicles))
-
-    def update(self, s, vehicle):
-        return self.emit(s, "update", vehicle)
-
-    def add(self, s, vehicle):
-        return self.emit(s, "add", vehicle)
-
-    def remove(self, s, vid):
-        return self.emit(s, "remove", {"id": vid, "type": "vehicle"})
-
-
-def part_dir(root):
-    d = root / "stream=vehicles" / "date=2026-11-30" / "hour=14"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-def write_gz(root, name, lines):
-    with gzip.open(part_dir(root) / f"{name}.jsonl.gz", "wt", encoding="utf-8") as fh:
-        fh.write("".join(line + "\n" for line in lines))
+from tests.bronze_fixtures import MON, SUN, Feed, part_dir, write_gz
 
 
 def run(root, *feeds, **kwargs):
@@ -118,8 +53,8 @@ def test_reads_gz_and_open_files_and_counts_bad_lines(tmp_path):
 def test_service_dates_and_day_types():
     con = connect()
     rows = con.execute("""
-        SELECT service_date(TIMESTAMPTZ '2026-11-29 07:30:00+00'),  -- 02:30 Sun in Boston
-               service_date(TIMESTAMPTZ '2026-11-29 08:30:00+00'),  -- 03:30 Sun
+        SELECT service_date(TIMESTAMPTZ '2026-11-29 08:30:00+00'),  -- 03:30 Sun in Boston
+               service_date(TIMESTAMPTZ '2026-11-29 09:30:00+00'),  -- 04:30 Sun
                service_date(TIMESTAMPTZ '2026-12-01 00:30:00+00'),  -- 19:30 Mon
                day_type(DATE '2026-11-26'), day_type(DATE '2026-11-29'),
                day_type(DATE '2026-11-30'), day_group(DATE '2026-11-27')
@@ -341,8 +276,50 @@ def test_null_stop_runs_and_what_surrounds_them(tmp_path):
                    ("last stop of trip", "first stop of trip", "trip changed"): 1}
 
 
+def test_flip_backs_in_both_directions_on_one_trip_only(tmp_path):
+    f = Feed("aaaaaaaa", MON)
+    f.reset(0, f.v("v1", "STOPPED_AT", 10, -5), f.v("v2", "STOPPED_AT", 30, -5),
+            f.v("v3", "STOPPED_AT", 10, -5, trip="t3"))
+    f.update(10, f.v("v1", "INCOMING_AT", 20, 6))     # ahead to 20
+    f.update(11, f.v("v2", "STOPPED_AT", 20, 7))      # back to 20
+    f.update(12, f.v("v3", "INCOMING_AT", 20, 8, trip="t4"))
+    f.update(14, f.v("v2", "STOPPED_AT", 30, 10))     # and ahead again, 3 s away
+    f.update(15, f.v("v1", "INCOMING_AT", 20, 10))
+    f.update(20, f.v("v1", "STOPPED_AT", 10, 16))     # back at 10, 10 s away
+    f.update(22, f.v("v3", "STOPPED_AT", 10, 18, trip="t4"))  # trip changed: not a flip
+    f.update(30, f.v("v1", "IN_TRANSIT_TO", 20, 26))
+    f.update(40, f.v("v1", "STOPPED_AT", 20, 36))     # 10, 20, 10, 20 counts once
+
+    fb = by_key(run(tmp_path, f)["flip_backs"]["by_pattern"], "pattern")
+    assert set(fb) == {"ahead and back", "back and ahead"}
+    ahead = fb["ahead and back"]
+    assert (ahead["n"], ahead["obs_p50"], ahead["over_30s"]) == (1, 2, 0)
+    assert ahead["p50"] == pytest.approx(10)
+    assert fb["back and ahead"]["p50"] == pytest.approx(3)
+
+
+def test_implied_speed_at_stop_changes(tmp_path):
+    # 0.001 degrees of latitude is about 111.2 m
+    f = Feed("aaaaaaaa", MON)
+    f.reset(0, f.v("v1", "STOPPED_AT", 10, 0, lat=42.0, lon=-71.0),
+            f.v("v2", "STOPPED_AT", 10, 0))
+    f.update(10, f.v("v1", "IN_TRANSIT_TO", 20, 10, lat=42.001, lon=-71.0))   # 11 m/s
+    f.update(11, f.v("v2", "IN_TRANSIT_TO", 20, 11))                          # no position
+    f.update(20, f.v("v1", "STOPPED_AT", 20, 20, lat=42.0015, lon=-71.0))
+    f.update(30, f.v("v1", "IN_TRANSIT_TO", 30, 30, lat=42.0115, lon=-71.0))  # 111 m/s
+
+    sp = run(tmp_path, f)["speeds"]
+    row = by_key(sp["by_size"], "skipped")["0"]
+    assert (row["pairs"], row["no_position"], row["no_time_gap"]) == (3, 1, 0)
+    assert (row["over_25"], row["over_35"], row["over_50"]) == (1, 1, 1)
+    assert row["max_mps"] == pytest.approx(111.2, abs=0.5)
+    assert [(r["vehicle_id"], r["from_seq"], r["to_seq"]) for r in sp["fastest"]] \
+        == [("v1", 20, 30), ("v1", 10, 20)]
+
+
 def test_report_is_the_same_on_every_run(tmp_path):
     write_gz(tmp_path, "part-0", skip_feed().lines)
     first = render(profile(tmp_path))
     assert first == render(profile(tmp_path))
     assert "## 8. Rows with no stop" in first
+    assert "## 10. Implied speed at stop changes" in first

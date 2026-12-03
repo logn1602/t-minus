@@ -4,7 +4,9 @@ Answers the questions the silver layer has to be designed around: how often
 vehicles update, which current_status transitions happen, how often a vehicle
 gets past a stop between two updates, how often updated_at goes backwards,
 how many vehicles are NON_REVENUE, how often reset shows up mid-connection,
-what the rows without a stop look like, and how far behind the feed runs.
+what the rows without a stop look like, how far behind the feed runs, how
+long a vehicle shows a neighbouring stop before snapping back, and how fast
+vehicles appear to move when their stop changes.
 
     python -m scripts.profile_bronze [--root data/bronze/mbta] [--out report.md]
 
@@ -31,11 +33,9 @@ from pathlib import Path
 
 import duckdb
 
+from processing.bronze import LOCAL_TZ, SERVICE_DAY_START_HOUR, find_files
+
 STREAM = "vehicles"
-LOCAL_TZ = "America/New_York"
-# Trains run past midnight, so 01:30 belongs to the previous service day.
-# 03:00 local is after the last trains and before the first ones.
-SERVICE_DAY_START_HOUR = 3
 # Days with holiday service, or close to it. Extend as more data comes in.
 HOLIDAYS = {
     date(2026, 11, 26): "Thanksgiving",
@@ -54,25 +54,13 @@ ENVELOPE = ('{"received_at":"VARCHAR","stream":"VARCHAR","conn":"VARCHAR","seq":
             '"event":"VARCHAR","parse_error":"BOOLEAN","data":"JSON"}')
 VEHICLE = ('{"id":"VARCHAR",'
            '"attributes":{"current_status":"VARCHAR","current_stop_sequence":"BIGINT",'
-           '"direction_id":"BIGINT","updated_at":"VARCHAR","revenue":"VARCHAR"},'
+           '"direction_id":"BIGINT","updated_at":"VARCHAR","revenue":"VARCHAR",'
+           '"latitude":"DOUBLE","longitude":"DOUBLE"},'
            '"relationships":{"route":{"data":{"id":"VARCHAR"}},"stop":{"data":{"id":"VARCHAR"}},'
            '"trip":{"data":{"id":"VARCHAR"}}}}')
 
 
 # ---------------------------------------------------------------- setup
-
-def find_files(root: Path) -> tuple[list[str], list[str]]:
-    """Return (files to read, open files skipped because a .gz copy exists).
-
-    During compression an hour can briefly exist as both part.jsonl and
-    part.jsonl.gz, and rsync may catch that. The .gz is the complete one."""
-    base = Path(root) / f"stream={STREAM}"
-    closed = set(base.glob("date=*/hour=*/part-*.jsonl.gz"))
-    open_files = set(base.glob("date=*/hour=*/part-*.jsonl"))
-    skipped = {p for p in open_files if p.with_name(p.name + ".gz") in closed}
-    files = sorted(closed | (open_files - skipped))
-    return [str(p) for p in files], sorted(str(p) for p in skipped)
-
 
 def connect() -> duckdb.DuckDBPyConnection:
     """An in-memory DuckDB session with the calendar and time helpers."""
@@ -90,6 +78,10 @@ def connect() -> duckdb.DuckDBPyConnection:
             CASE WHEN day_type(d) = 'weekday' THEN 'weekday' ELSE 'weekend/holiday' END;
         CREATE MACRO secs(a, b) AS (epoch_ms(a) - epoch_ms(b)) / 1000.0;
         CREATE MACRO utc_text(ts) AS strftime(ts, '%Y-%m-%d %H:%M:%S');
+        CREATE MACRO haversine_m(lat1, lon1, lat2, lon2) AS
+            2 * 6371000 * asin(sqrt(
+                pow(sin(radians(lat2 - lat1) / 2), 2)
+                + cos(radians(lat1)) * cos(radians(lat2)) * pow(sin(radians(lon2 - lon1) / 2), 2)));
         CREATE MACRO local_text(ts) AS strftime(timezone('{LOCAL_TZ}', ts), '%Y-%m-%d %H:%M:%S');
     """)
     return con
@@ -168,7 +160,9 @@ def load(con: duckdb.DuckDBPyConnection, files: list[str]) -> None:
                    v.attributes.current_status AS current_status,
                    v.attributes.current_stop_sequence AS stop_seq,
                    TRY_CAST(v.attributes.updated_at AS TIMESTAMPTZ) AS updated_at,
-                   v.attributes.revenue AS revenue
+                   v.attributes.revenue AS revenue,
+                   v.attributes.latitude AS lat,
+                   v.attributes.longitude AS lon
             FROM flat f JOIN conns c USING (conn)
             WHERE v.id IS NOT NULL
         ), removals AS (
@@ -212,6 +206,8 @@ def load(con: duckdb.DuckDBPyConnection, files: list[str]) -> None:
                    lag(stop_id) OVER w AS p_stop_id,
                    lag(trip_id) OVER w AS p_trip_id,
                    lag(revenue) OVER w AS p_revenue,
+                   lag(lat) OVER w AS p_lat,
+                   lag(lon) OVER w AS p_lon,
                    lag(nostop) OVER w AS p_nostop,
                    lag(resets_so_far) OVER w AS p_resets,
                    lag(removes_so_far) OVER w AS p_removes
@@ -364,7 +360,9 @@ def skips(con, min_witness_trips: int) -> dict:
         SELECT vehicle_id, vord, conn, seq, route_id, direction_id, trip_id, service_date,
                p_stop_seq AS a, p_stop_id AS a_stop, stop_seq AS b, stop_id AS b_stop,
                p_stop_id = stop_id AS same_stop,
-               p_status, current_status, secs(received_at, p_received_at) AS gap_s
+               p_status, current_status, secs(received_at, p_received_at) AS gap_s,
+               secs(updated_at, p_updated_at) AS ua_gap_s,
+               haversine_m(p_lat, p_lon, lat, lon) AS dist_m
         FROM obs
         WHERE kind = 'contiguous' AND trip_id = p_trip_id
           AND NOT nostop AND NOT p_nostop
@@ -724,8 +722,95 @@ def latency(con) -> dict:
     return out
 
 
+def flip_backs(con) -> dict:
+    """Vehicle at stop A, then at a neighbouring stop B, then at A again, all
+    on one trip with nothing else in between. away_s runs from the first
+    observation at B to the first one back at A (updated_at).
+
+    "back and ahead" (B is the earlier stop) leaves out A, B, A, B: that is
+    the vehicle snapping back and then really leaving, already counted as
+    "ahead and back"."""
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE visit_runs AS
+        WITH v AS (
+            SELECT *,
+                   sum(CASE WHEN kind = 'contiguous' AND trip_id IS NOT DISTINCT FROM p_trip_id
+                                 AND stop_id IS NOT DISTINCT FROM p_stop_id
+                            THEN 0 ELSE 1 END)
+                       OVER (PARTITION BY vehicle_id ORDER BY vord ROWS UNBOUNDED PRECEDING) AS visit,
+                   sum(CASE WHEN kind = 'contiguous' THEN 0 ELSE 1 END)
+                       OVER (PARTITION BY vehicle_id ORDER BY vord ROWS UNBOUNDED PRECEDING) AS chain
+            FROM obs
+        )
+        SELECT vehicle_id, visit, min(chain) AS chain, min(route_id) AS route_id,
+               min(trip_id) AS trip_id, min(stop_id) AS stop_id,
+               arg_min(stop_seq, vord) AS stop_seq, min(updated_at) AS first_ua, count(*) AS n
+        FROM v GROUP BY 1, 2
+    """)
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE flips AS
+        WITH s AS (
+            SELECT *,
+                   lag(stop_id) OVER w AS p_stop, lag(trip_id) OVER w AS p_trip,
+                   lag(stop_seq) OVER w AS p_seq, lag(chain) OVER w AS p_chain,
+                   lag(stop_id, 2) OVER w AS pp_stop,
+                   lead(stop_id) OVER w AS n_stop, lead(trip_id) OVER w AS n_trip,
+                   lead(chain) OVER w AS n_chain, lead(first_ua) OVER w AS n_first_ua
+            FROM visit_runs WINDOW w AS (PARTITION BY vehicle_id ORDER BY visit)
+        )
+        SELECT CASE WHEN stop_seq > p_seq THEN 'ahead and back' ELSE 'back and ahead' END AS pattern,
+               route_id, n AS obs_away, secs(n_first_ua, first_ua) AS away_s
+        FROM s
+        WHERE stop_id IS NOT NULL AND p_stop IS NOT NULL AND stop_id <> p_stop AND n_stop = p_stop
+          AND trip_id = p_trip AND n_trip = trip_id AND chain = p_chain AND chain = n_chain
+          AND (stop_seq > p_seq OR pp_stop IS DISTINCT FROM stop_id)
+    """)
+    select = """
+        count(*) AS n,
+        quantile_cont(away_s, 0.5) AS p50, quantile_cont(away_s, 0.9) AS p90,
+        quantile_cont(away_s, 0.95) AS p95, quantile_cont(away_s, 0.99) AS p99,
+        max(away_s) AS max_s, quantile_cont(obs_away, 0.5) AS obs_p50,
+        count(*) FILTER (WHERE away_s > 30) AS over_30s,
+        count(*) FILTER (WHERE away_s > 60) AS over_60s"""
+    return {
+        "by_pattern": _rows(con, f"SELECT pattern, {select} FROM flips GROUP BY 1 ORDER BY 1"),
+        "by_route": _rows(con, f"""
+            SELECT route_id, {select} FROM flips WHERE pattern = 'ahead and back'
+            GROUP BY 1 ORDER BY 1"""),
+    }
+
+
+def speeds(con) -> dict:
+    """Implied speed between the last observation at one stop and the first at
+    the next, for advances on the same trip (needs skips() first)."""
+    select = """
+        count(*) AS pairs,
+        count(*) FILTER (WHERE dist_m IS NULL) AS no_position,
+        count(*) FILTER (WHERE dist_m IS NOT NULL AND ua_gap_s <= 0) AS no_time_gap,
+        quantile_cont(dist_m / ua_gap_s, 0.5) FILTER (WHERE ua_gap_s > 0) AS p50,
+        quantile_cont(dist_m / ua_gap_s, 0.95) FILTER (WHERE ua_gap_s > 0) AS p95,
+        quantile_cont(dist_m / ua_gap_s, 0.99) FILTER (WHERE ua_gap_s > 0) AS p99,
+        quantile_cont(dist_m / ua_gap_s, 0.999) FILTER (WHERE ua_gap_s > 0) AS p999,
+        max(dist_m / ua_gap_s) FILTER (WHERE ua_gap_s > 0) AS max_mps,
+        count(*) FILTER (WHERE ua_gap_s > 0 AND dist_m / ua_gap_s > 25) AS over_25,
+        count(*) FILTER (WHERE ua_gap_s > 0 AND dist_m / ua_gap_s > 35) AS over_35,
+        count(*) FILTER (WHERE ua_gap_s > 0 AND dist_m / ua_gap_s > 50) AS over_50"""
+    size = "CASE WHEN skipped >= 3 THEN '3+' ELSE skipped::VARCHAR END"
+    return {
+        "by_size": _rows(con, f"SELECT {size} AS skipped, {select} FROM advances GROUP BY 1 ORDER BY 1"),
+        "by_route": _rows(con, f"""
+            SELECT route_id, {select} FROM advances WHERE skipped = 0 GROUP BY 1 ORDER BY 1"""),
+        "fastest": _rows(con, """
+            SELECT vehicle_id, conn, seq, route_id, trip_id, a AS from_seq, b AS to_seq, skipped,
+                   round(dist_m) AS dist_m, ua_gap_s, round(dist_m / ua_gap_s, 1) AS mps
+            FROM advances WHERE ua_gap_s > 0 AND dist_m IS NOT NULL
+            ORDER BY dist_m / ua_gap_s DESC, conn, seq, vehicle_id LIMIT 5
+        """),
+    }
+
+
 def profile(root: Path, min_witness_trips: int = DEFAULT_MIN_WITNESS_TRIPS) -> dict:
-    files, skipped = find_files(root)
+    files, skipped = find_files(root, STREAM)
     if not files:
         raise SystemExit(f"no bronze files for stream={STREAM} under {root}")
     con = connect()
@@ -740,6 +825,8 @@ def profile(root: Path, min_witness_trips: int = DEFAULT_MIN_WITNESS_TRIPS) -> d
         "resets": resets(con),
         "latency": latency(con),
         "null_stops": null_stops(con),
+        "flip_backs": flip_backs(con),
+        "speeds": speeds(con),
     }
 
 
@@ -924,6 +1011,35 @@ def render(res: dict) -> str:
         _table(n["breakdown"]),
         "What comes before and after each run:", "",
         _table(n["run_context"]),
+    ]
+    f = res["flip_backs"]
+    flip_cols = ["n", "p50", "p90", "p95", "p99", "max_s", "obs_p50", "over_30s", "over_60s"]
+    flip_hdr = ["n", "away p50 s", "p90 s", "p95 s", "p99 s", "max s", "obs away p50",
+                "over 30 s", "over 60 s"]
+    lines += [
+        "## 9. Flip-backs", "",
+        "Stop A, then a neighbouring stop B, then A again, on one trip with nothing in between. "
+        "Away = first observation at B to the first one back at A (updated_at).", "",
+        _table(f["by_pattern"], ["pattern"] + flip_cols, ["pattern"] + flip_hdr),
+        "Ahead and back, by route:", "",
+        _table(f["by_route"], ["route_id"] + flip_cols, ["route"] + flip_hdr),
+    ]
+
+    sp = res["speeds"]
+    sp_cols = ["pairs", "no_position", "no_time_gap", "p50", "p95", "p99", "p999", "max_mps",
+               "over_25", "over_35", "over_50"]
+    sp_hdr = ["pairs", "no position", "no time gap", "p50 m/s", "p95", "p99", "p99.9", "max",
+              "> 25 m/s", "> 35 m/s", "> 50 m/s"]
+    lines += [
+        "## 10. Implied speed at stop changes", "",
+        "Advances from section 3: straight-line distance between the two vehicle positions over "
+        "the updated_at gap.", "",
+        "By number of stops skipped:", "",
+        _table(sp["by_size"], ["skipped"] + sp_cols, ["skipped"] + sp_hdr),
+        "No skipped stop, by route:", "",
+        _table(sp["by_route"], ["route_id"] + sp_cols, ["route"] + sp_hdr),
+        "Fastest:", "",
+        _table(sp["fastest"]),
     ]
     return "\n".join(lines).rstrip() + "\n"
 
