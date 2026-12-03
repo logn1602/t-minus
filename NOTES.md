@@ -1,0 +1,250 @@
+# Notes
+
+Running log of what was tried, what broke, and why. Newest first.
+
+## 2026-12-03: bronze vehicle profile
+
+Before writing silver I wanted real numbers on how the vehicles feed behaves.
+Script: `scripts/profile_bronze.py` (DuckDB, deps in `requirements-processing.txt`).
+
+```
+pip install -r requirements-processing.txt
+python -m scripts.profile_bronze > report.md     # about 5 s and 3 GB RAM on the laptop
+```
+
+### Data
+
+- 138 hourly files, 2026-11-28 02:54 UTC to 2026-12-03 19:01 UTC
+  (Fri 11-27 21:54 to Thu 12-03 14:01 Boston).
+- 2,138,266 lines. 0 malformed, 0 `parse_error`, 0 duplicate `(conn, seq)`, 0 seq gaps inside
+  a connection, `received_at` never goes backwards inside a connection. So the collector is
+  doing its job.
+- 681 vehicles, 2,128,335 vehicle observations (add + update + each entry of a reset).
+- 7 connections. Reconnect gaps are 1.7 to 3.1 s, except one of 91 s at 01:46 Boston on 12-03.
+  That one matches `READ_TIMEOUT_S = 90`: the feed went quiet overnight and the collector
+  reconnected, so nothing was collected for those 91 s. One connection (`98373f47`) lived only 52 s;
+  I don't know why and didn't pull the VM logs.
+
+How pairs work in the script: each observation is compared with the same vehicle's previous one.
+A pair is "contiguous" only if both are on the same connection, no `remove` came in between, and
+no reset in between left the vehicle out. Of 2,127,654 pairs: 2,117,162 contiguous, 9,373 across
+a remove, 1,097 across a reconnect, 22 across a reset that dropped the vehicle.
+
+### Calendar
+
+Service date = Boston date with the day starting at 03:00, so late trains stay on their day.
+
+| service date | day | type | events | vehicles | hours |
+|---|---|---|---|---|---|
+| 2026-11-27 | Fri | holiday | 67,491 | 97 | 6 (evening only) |
+| 2026-11-28 | Sat | weekend | 340,231 | 200 | 24 |
+| 2026-11-29 | Sun | weekend | 303,518 | 189 | 24 |
+| 2026-11-30 | Mon | weekday | 416,101 | 296 | 24 |
+| 2026-12-01 | Tue | weekday | 417,660 | 346 | 24 |
+| 2026-12-02 | Wed | weekday | 415,174 | 422 | 24 |
+| 2026-12-03 | Thu | weekday | 178,091 | 258 | 12 (partial) |
+
+Thanksgiving Day itself (11-26) is not in the data. The only "holiday" hours are the Friday
+evening after it. "Weekend/holiday" below is basically the Thanksgiving weekend Saturday and
+Sunday, so it says nothing about holiday service proper. The holiday list is a constant in the
+script (11-26, 11-27, 12-25, 01-01).
+
+### 1. How often vehicles update
+
+Contiguous add/update pairs, gap in `received_at`. The second pair of columns only counts pairs
+where `updated_at` moved forward.
+
+| group | pairs | gap p50 s | gap p95 s | updated_at gap p50 s | updated_at gap p95 s |
+|---|---|---|---|---|---|
+| all | 2,116,574 | 7.0 | 60.3 | 7.0 | 65.0 |
+| weekday | 1,412,875 | 7.2 | 60.4 | 7.0 | 66.0 |
+| weekend/holiday | 703,699 | 6.7 | 60.2 | 6.0 | 62.0 |
+| Blue | 124,495 | 15.3 | 65.8 | 17.0 | 73.0 |
+| Orange | 342,400 | 13.5 | 37.1 | 19.0 | 60.0 |
+| Red | 287,731 | 15.6 | 65.0 | 22.0 | 80.0 |
+| Green-B | 274,755 | 5.3 | 62.8 | 5.0 | 67.0 |
+| Green-C | 180,287 | 5.9 | 64.9 | 6.0 | 73.0 |
+| Green-D | 430,720 | 4.7 | 59.3 | 4.0 | 61.0 |
+| Green-E | 321,139 | 5.6 | 61.7 | 6.0 | 63.0 |
+| Mattapan | 155,047 | 3.6 | 23.2 | 3.0 | 25.0 |
+
+- Heavy rail updates about every 15 s, Green about every 5 s, Mattapan every 3.6 s. p95 is about
+  a minute almost everywhere.
+- Weekday and weekend cadence are the same for practical purposes.
+- 16% of updates repeat the previous `updated_at`: 50% on Orange, 32% on Red, 2 to 8% elsewhere.
+  In a 6 hour sample (12-02, 14:00 to 19:59 UTC), about 81% of the repeats on heavy rail only
+  changed `carriages` (occupancy). But across all routes about 5,600 repeats were `current_status`
+  changes with no new `updated_at`. So silver can't dedupe on `updated_at`, and a status change
+  can come with a stale timestamp.
+
+### 2. current_status transitions
+
+Contiguous pairs, reset entries included.
+
+| from | to | n | % | stop changed | trip changed |
+|---|---|---|---|---|---|
+| INCOMING_AT | INCOMING_AT | 1,022,596 | 48.30 | 326 | 4,161 |
+| IN_TRANSIT_TO | IN_TRANSIT_TO | 325,965 | 15.40 | 1,170 | 4,095 |
+| INCOMING_AT | STOPPED_AT | 219,492 | 10.37 | 7,955 | 4,913 |
+| STOPPED_AT | STOPPED_AT | 195,988 | 9.26 | 2,487 | 5,785 |
+| STOPPED_AT | IN_TRANSIT_TO | 122,924 | 5.81 | 122,905 | 3,637 |
+| IN_TRANSIT_TO | INCOMING_AT | 120,278 | 5.68 | 183 | 434 |
+| STOPPED_AT | INCOMING_AT | 102,373 | 4.84 | 102,327 | 258 |
+| IN_TRANSIT_TO | STOPPED_AT | 5,300 | 0.25 | 1,346 | 770 |
+| INCOMING_AT | IN_TRANSIT_TO | 2,246 | 0.11 | 693 | 200 |
+
+- Departures show up two ways: STOPPED_AT to IN_TRANSIT_TO, or straight to INCOMING_AT at the
+  next stop (102k, about 45% of departures). Silver has to accept both.
+- IN_TRANSIT_TO to STOPPED_AT (no INCOMING_AT in between) is rare, 0.25%.
+- Trip ids change while the vehicle sits STOPPED_AT (5,785 times), which is the terminal
+  turnaround.
+
+### 3. Skipping a stop between updates
+
+This took three tries to measure honestly.
+
+1. `current_stop_sequence` isn't contiguous (steps of 10, branch gaps like Green-D 130 to 310),
+   so "sequence jumped by more than one step" is useless.
+2. I switched to witnesses: a stop between a and b counts as skipped if at least 3 other trips on
+   that route and direction were seen at a, at that stop, and at b. The top results were Green-E
+   "1 to 680, 27 stops skipped in 2 s". Sequence 1 means "first stop of this trip", so it names a
+   different stop on short-turn trips. And at Heath St the feed renumbers a vehicle 680, 1, 680
+   at the same stop_id before the trip id changes.
+3. Final rule: the ends must match on stop_id as well as sequence, a sequence change with the same
+   stop_id is "renumbered in place" and not movement, and a witnessed stop only counts if this
+   trip instance (vehicle, trip, service date) was never seen there. The last condition removed
+   553 jumps where the vehicle went on to show every stop in between (Union Square tracks have
+   different stop_ids, so condition two alone didn't catch them).
+
+Results:
+
+- 4,747 of 222,061 advances (2.14%) skip at least one stop, 7,476 stops in total.
+- It's a Green Line thing: B 618, C 479, D 1,629, E 2,011 pairs. Blue 0, Mattapan 0, Orange 4,
+  Red 6.
+- Skips happen on longer gaps: p50 63 s vs 39 s for all advances. Almost all start at
+  STOPPED_AT, i.e. the vehicle left a stop and the next update was already one or more stops on.
+- By size: 2,717 pairs skip 1 stop, 1,643 skip 2, 387 skip 3 or more. The 3+ bucket includes
+  impossible ones: 16 to 23 stops in 5 to 35 s on Green-D, often on `ADDED-` trips. Those are
+  position or assignment corrections, not travel.
+- With only 1 witness trip required, the count is 8,097 pairs. The threshold of 3 is a judgment
+  call.
+
+Going backwards on the same trip, to a different stop: 3,840 pairs.
+
+- One stop back: 2,170, p50 6.3 s, usually INCOMING_AT the next stop then STOPPED_AT the previous
+  one again. The feed moves the vehicle ahead, then takes it back.
+- End of trip to start: 1,004. The vehicle turned around without getting a new trip id.
+- Further back: 666.
+- Plus 1,071 same-stop renumberings (67 up, 1,004 down). 683 of the downs go from the trip's last
+  sequence to its first, which is the terminal flip described above.
+
+Stop visits that never show STOPPED_AT (a visit is a run of observations at one stop_id of one
+trip): 26,038 of 265,039 (9.8%). By route: Green-D 20.7%, Green-E 14.2%, Green-B 8.6%,
+Red 7.9%, Mattapan 7.4%, Green-C 7.2%, Orange 5.9%, Blue 0.6%.
+
+### 4. updated_at going backwards
+
+3 of 2,127,654 pairs.
+
+- 1 contiguous: G-10156, 2 s back, on the same update where its trip switched to an `ADDED-` trip.
+  Checked against the raw lines.
+- 2 across a remove and re-add: 88 s and 1 s.
+
+Inside a connection, seq order and `updated_at` order agree. Clamping `updated_at` to be
+non-decreasing per vehicle is enough.
+
+### 5. NON_REVENUE
+
+None. All 2,128,335 observations say REVENUE, for all 681 vehicles.
+
+My guess, not verified: the collector subscribes with `filter[route]` for the subway routes, and
+non-revenue moves don't carry a route, so they never reach bronze. Checking that would mean
+querying the API without the route filter, which I haven't done. For now silver doesn't need a
+revenue filter, but it should keep the column, because this changes if the route filter ever
+goes away.
+
+### 6. Resets in the middle of a connection
+
+21 resets. All 7 connections start with a seq 0 reset (10 to 107 vehicles). 14 come mid-connection:
+
+- Every service day at 08:59 UTC (03:59 Boston) the feed sends an empty reset. Between 1 and 25
+  minutes later another reset follows with 1 or 2 vehicles. That's 6 days, 12 resets.
+- Two more single-vehicle resets: 11-30 09:40 UTC and 12-03 08:47 UTC, both in the overnight gap.
+- None during service hours.
+
+So a mid-connection reset is the nightly wipe, not churn. Silver should treat vehicles missing
+from a reset as gone (22 pairs crossed such a gap), and must not turn that into departures or
+arrivals.
+
+### 7. Feed latency (received_at minus updated_at)
+
+"First sighting" is the first time a vehicle's `updated_at` value appears, so re-sent unchanged
+timestamps don't inflate the numbers.
+
+| group | first sightings | p50 s | p95 s | all add/update p50 s | all add/update p95 s |
+|---|---|---|---|---|---|
+| all | 1,788,872 | 4.1 | 6.2 | 4.3 | 45.3 |
+| weekday | 1,192,482 | 4.4 | 6.3 | 4.7 | 47.6 |
+| weekend/holiday | 596,390 | 3.4 | 4.9 | 3.5 | 41.1 |
+
+- About 4 s everywhere, every route between 4.0 and 4.1 s p50. No negatives (min 0.8 s), so no
+  sign of clock skew between the VM and the feed.
+- Weekend is about 1 s faster than weekday. Too small to matter for silver; maybe worth watching
+  as a model or drift feature.
+- 819 first sightings are over 60 s old. 696 are ordinary updates up to 282 s old. 97 are adds
+  right after a remove carrying an `updated_at` up to 4 hours old (a parked vehicle coming back
+  with its last fix). The other 26 are adds at a vehicle's first sighting or after a reconnect.
+
+Use `updated_at` for event time, not `received_at`. For an add after a remove, an old
+`updated_at` means "time unknown", not "this happened 4 hours ago".
+
+### 8. Rows with no stop
+
+4,273 add/update rows (plus 1 reset entry) have both `stop` and `current_stop_sequence` null.
+Never just one of the two. All are IN_TRANSIT_TO and REVENUE.
+
+| route | rows | vehicles |
+|---|---|---|
+| Green-E | 1,532 | 124 |
+| Green-B | 800 | 107 |
+| Green-D | 555 | 117 |
+| Green-C | 551 | 112 |
+| Orange | 327 | 16 |
+| Red | 276 | 27 |
+| Mattapan | 119 | 20 |
+| Blue | 113 | 50 |
+
+They come in 1,702 runs over 365 vehicles, p50 2.1 s, p95 486 s. 1,609 runs end at a stop.
+
+- 938 runs (55%) sit between the last stop of one trip and the first stop of the next, p50 1.8 s.
+  That's the terminal turnaround.
+- 185 go from mid-trip to the first stop of a new trip, and 153 from the last stop to mid-trip on a
+  new trip. These are probably short turns or reassignments.
+- 42 go mid-trip to mid-trip on the same trip, p50 26 s. These are real dropouts.
+- 49 go from mid-trip back to the first stop of the same trip, p50 155 s. Looks like a turnback
+  that kept its trip id.
+
+Silver should not emit stop events from these rows, but it should keep them as "between trips"
+state rather than treating the vehicle as gone.
+
+### What this means for silver
+
+- Order by `(conn, seq)`, use `updated_at` as event time, clamp it per vehicle.
+- Arrivals have to be inferred. About 10% of stop visits never show STOPPED_AT, and on Green some
+  stops are never seen at all. A departure from stop n to anything past n+1 means the stops in
+  between were passed.
+- Debounce stop changes: one-stop-back flips (p50 6 s), same-stop renumbering, and turnarounds
+  that keep the old trip id.
+- Sanity check implied speed, to drop the multi-stop jumps that happen in seconds.
+- Don't dedupe on `updated_at`; status changes arrive without it moving.
+- Mid-connection reset means "drop everything", and it happens nightly at 03:59 Boston.
+- No NON_REVENUE handling needed under the current route filter.
+
+### Open questions
+
+- Is NON_REVENUE really excluded by the route filter? Needs one unfiltered API pull.
+- Terminal track stop_ids (`Union Square-01/02`, `Alewife-01/02`) and platform ids need mapping
+  to stations. GTFS static `parent_station` would do it.
+- Why connection `98373f47` only lasted 52 s.
+- Only one weekend and a Friday evening so far. Re-run the day split once there's a real holiday
+  in the data (12-25).
