@@ -262,6 +262,38 @@ def test_rule12_both_events_of_a_revisit_share_its_visit_index():
     assert s10 == [("departure", 0, 10), ("arrival", 1, 110), ("departure", 1, 180)]
 
 
+def test_rule12_trip_change_in_place_numbers_the_departure_under_its_own_trip():
+    # Seen on Green-E: t1 passes s20, the vehicle runs another trip, comes back
+    # to s20 on t2 and the trip id changes in place back to t1 before it
+    # leaves. The arrival is t2's first visit to s20, the departure t1's second.
+    f = Feed("aaaaaaaa", MON)
+    f.reset(0, v(f, "STOPPED_AT", 10, 0))
+    f.update(10, v(f, "IN_TRANSIT_TO", 20, 10))
+    f.update(20, v(f, "IN_TRANSIT_TO", 30, 20))
+    f.update(90, v(f, "STOPPED_AT", 30, 90))
+    f.update(100, v(f, "IN_TRANSIT_TO", 1, 100, trip="t2", stop="s40"))
+    f.update(170, v(f, "STOPPED_AT", 1, 170, trip="t2", stop="s40"))
+    f.update(180, v(f, "IN_TRANSIT_TO", 2, 180, trip="t2", stop="s20"))
+    f.update(250, v(f, "STOPPED_AT", 2, 250, trip="t2", stop="s20"))
+    f.update(260, v(f, "STOPPED_AT", 20, 260))                      # back to t1 in place
+    f.update(270, v(f, "IN_TRANSIT_TO", 30, 270))
+    f.update(340, v(f, "STOPPED_AT", 30, 340))
+    events, q = track(f)
+    assert [(e.event_type, e.stop_id, e.trip_id, e.visit_index, secs(e.event_time))
+            for e in events] == [
+        ("departure", "s10", "t1", 0, 10),
+        ("arrival", "s20", "t1", 0, 20), ("departure", "s20", "t1", 0, 20),
+        ("arrival", "s30", "t1", 0, 90),
+        ("arrival", "s40", "t2", 0, 170),
+        ("departure", "s40", "t2", 0, 180),
+        ("arrival", "s20", "t2", 0, 250),
+        ("departure", "s20", "t1", 1, 270),
+        ("arrival", "s30", "t1", 1, 340),
+    ]
+    assert q["suppressed"] == {"n": 0, "by_cause": {}}
+    assert q["other"]["revisits"] == 2
+
+
 # ---------------------------------------------------------------- rule 7: chain breaks
 
 def test_rule7_trip_change_between_stops_breaks_the_chain():
