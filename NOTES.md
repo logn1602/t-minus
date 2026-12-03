@@ -157,11 +157,16 @@ non-decreasing per vehicle is enough.
 
 None. All 2,128,335 observations say REVENUE, for all 681 vehicles.
 
-My guess, not verified: the collector subscribes with `filter[route]` for the subway routes, and
-non-revenue moves don't carry a route, so they never reach bronze. Checking that would mean
-querying the API without the route filter, which I haven't done. For now silver doesn't need a
-revenue filter, but it should keep the column, because this changes if the route filter ever
-goes away.
+My first guess was that the `filter[route]` subscription drops non-revenue moves because they
+don't carry a route. That was wrong, see below.
+
+Checked 2026-12-03: a request with `filter[revenue]=NON_REVENUE` on Red returned a vehicle
+with every car `NOT_ACCEPTING_PASSENGERS`, while bronze has zero NON_REVENUE. So non-revenue
+vehicles do exist on our routes, and the default vehicles stream only sends revenue vehicles.
+Silver still skips NON_REVENUE, but only as a safeguard in case that default changes.
+
+The same check showed the stream also sends `: keep-alive` comment lines. `parse_sse` already
+ignores lines starting with `:`, so they never reach bronze.
 
 ### 6. Resets in the middle of a connection
 
@@ -238,11 +243,10 @@ state rather than treating the vehicle as gone.
 - Sanity check implied speed, to drop the multi-stop jumps that happen in seconds.
 - Don't dedupe on `updated_at`; status changes arrive without it moving.
 - Mid-connection reset means "drop everything", and it happens nightly at 03:59 Boston.
-- No NON_REVENUE handling needed under the current route filter.
+- Keep the NON_REVENUE skip as a safeguard. The default stream sends revenue vehicles only.
 
 ### Open questions
 
-- Is NON_REVENUE really excluded by the route filter? Needs one unfiltered API pull.
 - Terminal track stop_ids (`Union Square-01/02`, `Alewife-01/02`) and platform ids need mapping
   to stations. GTFS static `parent_station` would do it.
 - Why connection `98373f47` only lasted 52 s.
