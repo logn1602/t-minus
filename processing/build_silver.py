@@ -19,7 +19,6 @@ import json
 import os
 import sys
 import time
-from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
@@ -77,7 +76,10 @@ def build_day(root: Path, out: Path, service_date: date) -> dict:
         "REVISIT_MIN_STOPS": se.REVISIT_MIN_STOPS,
     }
 
-    table = pa.Table.from_pylist([asdict(e) for e in events], schema=SCHEMA)
+    # Column by column: dataclasses.asdict deep-copies every value and was a
+    # fifth of the run time.
+    table = pa.Table.from_pydict(
+        {f.name: [getattr(e, f.name) for e in events] for f in SCHEMA}, schema=SCHEMA)
     part_dir = out / "stop_events" / f"service_date={service_date.isoformat()}"
     part = part_dir / "part-0.parquet"
     _replace_file(part, lambda tmp: pq.write_table(table, tmp, compression="zstd"))
