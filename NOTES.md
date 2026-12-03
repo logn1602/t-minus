@@ -2,6 +2,200 @@
 
 Running log of what was tried, what broke, and why. Newest first.
 
+## 2026-12-03: silver stop events, first full run
+
+`python -m processing.build_silver --all` over everything in bronze: 7 service days, from
+Friday 11-27 at 21:54 (when collection started) to Thursday 12-03 at 14:01, Boston time. The
+rules are in `docs/decisions/0001-silver-stop-events.md`, numbered as in the code.
+
+24.6 s for all 7 days (about 5 s for a weekday of 415k bronze lines), about 290 MB peak memory,
+10 MB of Parquet. A second build gives byte-identical files. 442,297 rows, no duplicate keys.
+
+| service date | arrivals | inferred | departures | rows with visit_index 1 | repeats suppressed | complete |
+|---|---|---|---|---|---|---|
+| Fri 11-27 (from 21:54) | 6,965 | 13 | 6,860 | 98 | 0 | no |
+| Sat 11-28 | 35,042 | 83 | 34,449 | 142 | 8 | yes |
+| Sun 11-29 | 31,639 | 59 | 31,117 | 52 | 2 | yes |
+| Mon 11-30 | 43,519 | 128 | 42,834 | 27 | 7 | yes |
+| Tue 12-01 | 43,664 | 117 | 42,917 | 54 | 15 | yes |
+| Wed 12-02 | 43,917 | 196 | 43,165 | 36 | 9 | yes |
+| Thu 12-03 (to 14:01) | 18,283 | 51 | 17,926 | 5 | 6 | no |
+
+Arrivals include the inferred ones. Complete days only, 11-28 to 12-02:
+
+| route | arrivals | inferred | departures |
+|---|---|---|---|
+| Blue | 20,922 | 2 | 19,168 |
+| Green-B | 25,042 | 73 | 24,330 |
+| Green-C | 20,150 | 91 | 19,219 |
+| Green-D | 26,544 | 299 | 26,577 |
+| Green-E | 26,835 | 101 | 27,108 |
+| Mattapan | 8,302 | 2 | 7,735 |
+| Orange | 37,122 | 9 | 37,584 |
+| Red | 32,864 | 6 | 32,761 |
+
+Counters over all 7 days, from the quality files:
+
+- Chain breaks: 6,639 trip changes, 5,188 sequence not going up, 96 relocations.
+- Candidates: 220,141 confirmed by time, 11,082 by a further stop, 2,413 cancelled as flips.
+  893 were discarded at a final remove and 57 at the end of the window (all on 12-03, where
+  bronze stops mid-day).
+- Removes: 7,405 bridged, 1,415 expired, 1,708 not back, 2 stale. The removes entry below has
+  1,401 and 1,720; it was measured before the day boundary moved to 04:00.
+- 7,897 arrivals can't be known: the visit's first observation is already STOPPED_AT after a
+  first sighting or a chain break.
+- In place: 22,768 trip changes, 5,028 renumberings. 4,274 rows with no stop. One clamped
+  `updated_at`.
+
+### Revisits and repeats (rule 12)
+
+The plan keyed events on (vehicle, trip, stop, event type) and suppressed any second event.
+The first full run suppressed 438. By the number of other stops the vehicle was confirmed at
+between the kept row and the repeat:
+
+| other stops in between | repeats |
+|---|---|
+| 0 | 48 |
+| 1 | 18 |
+| 2 to 4 | 23 |
+| 5 or more | 349 |
+
+The ones with 5 or more are round trips that keep their trip id, on Green (243), Mattapan (92)
+and Blue (14), mostly late at night. Those are real visits, so the key got a `visit_index` and
+`REVISIT_MIN_STOPS = 2` splits repeats from revisits. It took three tries to number them right:
+
+- First I numbered visits per (vehicle, stop) over the whole day. That made every trip through
+  a stop a revisit: 188,428 of them, index up to 45. visit_index is now relative to the trip.
+- Numbering each event type separately let a revisit's arrival and departure get different
+  indexes when the first visit had no arrival (first seen STOPPED_AT). Joining arrivals to
+  departures then gave 11 negative dwells. Now a visit is numbered once, at its first event.
+- Tracing the long repeats that were left turned up 7 that weren't flips. G-10084 on 12-01
+  passed 70158 on trip 77745411 at 23:35, ran trip 77745213 and a string of `ADDED-` trips,
+  came back to 70158 at 01:16 on an `ADDED-` trip, and the feed switched it back to 77745411 in
+  place before it left. The arrival was numbered under the `ADDED-` trip, the departure took
+  that index, and it collided with the 23:35 departure. Now a visit is numbered under each trip
+  id it carries. That brought back 7 departures, all on Green and Mattapan, 21 min to 1 h 48 min
+  after the first pass. It also dropped the highest visit_index from 5 to 1: Mattapan trip ids
+  flip between a visit's arrival and its departure, and the old numbering leaked one trip's
+  count into the other's.
+
+Final: 414 rows with visit_index 1 (Green 268, Mattapan 118, Blue 20, Red 5, Orange 3), 246
+of them between 22:00 and 03:00. 47 repeats suppressed, 45 after a sequence_not_up break and
+2 after a trip change. 46 come within 10 minutes of the kept row. The other is R-548CF860 at
+Alewife-02 on 12-01: the feed had it leave at 18:51, it was back at Alewife-02 later, and it
+left for real at about 19:10 (Davis at 19:12). A typical one is R-548CF608 at Alewife-01 on
+12-01: departure kept at 09:53:00, repeat at 09:55:11. These are long flips, and the kept
+departure is the early, wrong one. Keeping the later one would mean retracting a row or holding
+departures longer. Not done.
+
+### Day boundary moved to 04:00
+
+The plan cut service days at 03:00 Boston. The cutoff block (rule 11) showed live service in
+the last hour before 03:00 on three nights:
+
+| service date | last event | events 02:00 to 03:00 | vehicles that changed stop |
+|---|---|---|---|
+| Fri 11-27 | Sat 02:45 | 233 | 13 |
+| Sat 11-28 | Sun 02:44 | 252 | 15 |
+| Wed 12-02 | Thu 02:18 | 16 | 1 |
+
+Weekend late-night service runs to about 02:45 and the first trains show up between 04:45 and
+05:07. 04:00 is inside that gap on every day, and just after the feed's nightly empty reset at
+03:59. At 04:00, the last hour (03:00 to 04:00) of every day with a full night in bronze has no
+events, no vehicle changing stop and no vehicle still tracked at the cutoff:
+
+| service date | first event | last event | vehicles seen 03:00 to 04:00, none moving |
+|---|---|---|---|
+| Fri 11-27 | (collection starts 21:54) | Sat 02:45 | 7 |
+| Sat 11-28 | 04:53 | Sun 02:44 | 4 |
+| Sun 11-29 | 05:07 | Mon 01:53 | 9 |
+| Mon 11-30 | 04:45 | Tue 01:53 | 10 |
+| Tue 12-01 | 04:45 | Wed 01:50 | 4 |
+| Wed 12-02 | 04:48 | Thu 02:18 | 2 |
+
+The first version of the `complete` flag only checked the end of the window, so 11-27 came out
+complete although collection started at 21:54. Now a day is complete only if bronze has an
+hour before the window starts and one at or after it ends.
+
+### Departure windows cover the dwell
+
+`[prev_time, event_time]` widths in seconds:
+
+| line | arrival p50 | departure p50 | departure p90 |
+|---|---|---|---|
+| Blue | 18 | 45 | 71 |
+| Green | 10 | 44 | 70 |
+| Mattapan | 6 | 16 | 65 |
+| Orange | 14 | 48 | 69 |
+| Red | 25 | 56 | 89 |
+
+Observed arrivals only. An inferred arrival's window runs from the last observation still
+heading for the stop to the first one past it: p50 120 s, p90 235 s.
+
+In 93.5% of the 211,686 departures that follow an observed arrival, `prev_time` is the
+arrival's `event_time`: silver saw nothing newer at the stop between STOPPED_AT and leaving.
+The departure window is about the dwell (p50 46 s, against 48 s from arrival to departure).
+Checked against bronze for 12-02, over dwells that showed STOPPED_AT and then moved on to a
+higher stop_sequence on the same trip:
+
+| line | dwells | no message after STOPPED_AT | messages, none with a newer updated_at | last message at the stop to first past it, p50 s | STOPPED_AT to first past it, p50 s |
+|---|---|---|---|---|---|
+| Blue | 4,594 | 99.9% | 0.0% | 45 | 45 |
+| Green | 20,265 | 89.2% | 0.4% | 45 | 47 |
+| Mattapan | 1,453 | 96.6% | 0.0% | 15 | 15 |
+| Orange | 8,599 | 14.2% | 85.7% | 11 | 48 |
+| Red | 7,496 | 65.8% | 29.1% | 41 | 59 |
+| all | 42,407 | 71.3% | 22.7% | 40 | 48 |
+
+The stream only sends a vehicle when something about it changes, and a standing train mostly
+doesn't change. On Orange it keeps sending (mostly occupancy, per the profile) but `updated_at`
+stays put. Red has both. So silver can't measure dwell.
+
+Two of my guesses along the way were wrong. I first blamed the wide windows on frozen
+`updated_at` (on 12-02 the last observation at the old stop came more than 10 s after its
+`updated_at` in 25.6% of departures). That is real, but mostly on Orange and Red; on most
+lines there is simply no message. I also guessed the first sign of leaving is often the vehicle
+already STOPPED_AT the next stop. It's 1% (412 of about 43,000 departures on 12-02); 53% are
+IN_TRANSIT_TO and 46% INCOMING_AT.
+
+### Why so few inferred arrivals
+
+The profile says 9.8% of stop visits never show STOPPED_AT, so I expected about that share of
+arrivals to be inferred. Silver infers 647 of 223,029 (0.3%). On 12-02:
+
+- The profile's visit is a run at one (stop_id, trip_id). Counted that way, 5,057 of 51,931
+  runs (9.7%) never show STOPPED_AT. Counted per stop_id alone, 1,660 of 47,503 (3.5%). About
+  two thirds of them go away once a trip change in place (rule 3) no longer splits a visit.
+- Silver has 1,661 never-stopped visits that day: 614 candidates never confirmed (flipped back,
+  or the vehicle went away first), 544 left through a chain break, 307 ended with the vehicle
+  gone, and 196 left by an ordinary departure. Only those 196 give an inferred arrival.
+
+### Terminals and other gaps
+
+- Blue has 1,754 more arrivals than departures on complete days. Two stops account for 1,731
+  of them: the last stop in each direction, 70060 and 70838, with 860 and 871 arrivals on those
+  days and no departures. Every line works the same way: the move from the last stop of one
+  trip to the first stop of the next is a trip change or a sequence that doesn't go up, so a
+  chain break. The end-of-trip platforms (Orange
+  70001 and 70036, Red 70061, 70093 and 70105, Mattapan 70275, Green 70107, 70161, 70201 and
+  70237) get arrivals and no or almost no departures. Terminal tracks (Forest Hills-01,
+  Alewife-02, Oak Grove-02, Union Square-02, Braintree-01 and the rest) get departures and never
+  an arrival.
+- 78 observed arrivals, 7 inferred ones and 10 departures have a zero-width window: the status
+  changed but `updated_at` didn't, and rule 2 keeps the old time.
+- Stops a vehicle was never seen at get no events (on Green some stops are skipped in the feed,
+  profile section 3).
+
+### Open questions
+
+- Parent stations from GTFS static, to join terminal platforms and tracks into one station.
+- Filling skipped stops needs stop order, from GTFS static or from our own history.
+- What gold uses for a departure time. `event_time` is the first message showing the train
+  gone. On Orange, the `received_at` of the messages during a dwell would narrow the window
+  from 48 s to 11 s, if a message with an old `updated_at` means the train was still there. I
+  don't know that it does.
+- Long flips keep the premature departure (above).
+
 ## 2026-12-03: removes get a 30 s grace
 
 The first version of the silver state machine treated every `remove` as final: drop the
