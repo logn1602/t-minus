@@ -69,3 +69,16 @@ def part_dir(root):
 def write_gz(root, name, lines):
     with gzip.open(part_dir(root) / f"{name}.jsonl.gz", "wt", encoding="utf-8") as fh:
         fh.write("".join(line + "\n" for line in lines))
+
+
+def write_part(root, hour, name, lines, gz=True):
+    """Write lines into the date=/hour= partition of the UTC datetime hour."""
+    d = root / "stream=vehicles" / f"date={hour:%Y-%m-%d}" / f"hour={hour:%H}"
+    d.mkdir(parents=True, exist_ok=True)
+    text = "".join(line + "\n" for line in lines)
+    if gz:
+        with gzip.open(d / f"{name}.jsonl.gz", "wt", encoding="utf-8") as fh:
+            fh.write(text)
+    else:
+        (d / f"{name}.jsonl").write_text(text, encoding="utf-8")
+    return d
