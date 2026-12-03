@@ -218,6 +218,30 @@ def test_rule12_long_flip_breaks_the_chain_and_its_repeat_departure_is_suppresse
     assert (ex["vehicle_id"], ex["trip_id"], ex["stop_id"], ex["event_type"]) \
         == ("v1", "t1", "s10", "departure")
     assert (ex["kept"]["seq"], ex["suppressed"]["seq"]) == (1, 5)
+    assert ex["visit_index"] == 0          # only s20 in between: the same visit again
+
+
+def test_rule12_a_round_trip_on_the_same_trip_id_is_a_new_visit():
+    f = Feed("aaaaaaaa", MON)
+    f.reset(0, v(f, "STOPPED_AT", 10, 0))
+    f.update(10, v(f, "IN_TRANSIT_TO", 20, 10))
+    f.update(20, v(f, "IN_TRANSIT_TO", 30, 20))
+    f.update(90, v(f, "STOPPED_AT", 30, 90))
+    f.update(100, v(f, "STOPPED_AT", 5, 100, stop="s10"))      # back at s10, same trip id
+    f.update(170, v(f, "STOPPED_AT", 5, 170, stop="s10"))
+    f.update(180, v(f, "IN_TRANSIT_TO", 6, 180, stop="s20"))
+    f.update(250, v(f, "STOPPED_AT", 6, 250, stop="s20"))
+    events, q = track(f)
+    assert [(e.event_type, e.stop_id, e.visit_index, secs(e.event_time)) for e in events] == [
+        ("departure", "s10", 0, 10),
+        ("arrival", "s20", 0, 20), ("departure", "s20", 0, 20),
+        ("arrival", "s30", 0, 90),
+        ("departure", "s10", 1, 180),
+        ("arrival", "s20", 1, 250),
+    ]
+    assert q["other"]["revisits"] == 2
+    assert q["suppressed"] == {"n": 0, "by_cause": {}}
+    assert q["chain_breaks"] == {"sequence_not_up": 1}
 
 
 # ---------------------------------------------------------------- rule 7: chain breaks
@@ -425,5 +449,5 @@ def test_rule11_cutoff_counts_what_is_live_in_the_last_hour():
     assert q["cutoff"] == {
         "from": "2026-12-01T07:00:00+00:00", "to": "2026-12-01T08:00:00+00:00",
         "vehicles_observed": 3, "tracked_at_cutoff": 3, "changed_stop": 2, "events": 1,
-        "candidates_discarded": 2,
+        "candidates_discarded": 2, "last_event_at": "2026-12-01T07:41:40+00:00",
     }

@@ -39,6 +39,7 @@ SCHEMA = pa.schema([
     pa.field("trip_id", pa.string()),
     pa.field("stop_id", pa.string(), nullable=False),
     pa.field("stop_sequence", pa.int32()),
+    pa.field("visit_index", pa.int16(), nullable=False),
     pa.field("event_time", UTC_US, nullable=False),
     pa.field("prev_time", UTC_US),
     pa.field("inferred", pa.bool_(), nullable=False),
@@ -73,6 +74,7 @@ def build_day(root: Path, out: Path, service_date: date) -> dict:
     quality["thresholds"] = {
         "FLIP_WINDOW_S": se.FLIP_WINDOW_S, "MAX_SPEED_MPS": se.MAX_SPEED_MPS,
         "MIN_JUMP_M": se.MIN_JUMP_M, "REMOVE_GRACE_S": se.REMOVE_GRACE_S,
+        "REVISIT_MIN_STOPS": se.REVISIT_MIN_STOPS,
     }
 
     table = pa.Table.from_pylist([asdict(e) for e in events], schema=SCHEMA)

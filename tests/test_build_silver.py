@@ -48,6 +48,9 @@ def test_writes_events_with_the_schema_and_in_time_order(tmp_path):
         ("departure", "v1", "s20", False),
         ("arrival", "v1", "s30", False),
     ]
+    keys = [(r["vehicle_id"], r["trip_id"], r["stop_id"], r["event_type"], r["visit_index"])
+            for r in rows]
+    assert len(keys) == len(set(keys))
     first = rows[1]
     assert first["service_date"] == DAY
     assert first["event_time"] == MON + timedelta(seconds=10)
@@ -68,7 +71,8 @@ def test_quality_file(tmp_path):
     assert q["suppressed"] == {"n": 0, "by_cause": {}}
     assert q["thresholds"]["REMOVE_GRACE_S"] == 30
     assert set(q["cutoff"]) == {"from", "to", "vehicles_observed", "tracked_at_cutoff",
-                                "changed_stop", "events", "candidates_discarded"}
+                                "changed_stop", "events", "candidates_discarded",
+                                "last_event_at"}
 
 
 def test_day_without_bronze_past_its_window_is_partial(tmp_path):

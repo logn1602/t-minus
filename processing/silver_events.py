@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 
 STOPPED_AT = "STOPPED_AT"
@@ -35,6 +35,9 @@ MIN_JUMP_M = 1000
 REMOVE_GRACE_S = 30
 # Rule 11: how far back from the end of the window the cutoff counters look.
 CUTOFF_WINDOW = timedelta(hours=1)
+# Rule 12: a return to a stop is a separate visit once the vehicle has been
+# at this many other stops since (NOTES.md, 2026-12-03 silver run).
+REVISIT_MIN_STOPS = 2
 # Rule 12: examples kept per cause of a suppressed duplicate.
 EXAMPLES_PER_CAUSE = 5
 
@@ -71,6 +74,7 @@ class StopEvent:
     trip_id: str | None
     stop_id: str
     stop_sequence: int | None
+    visit_index: int
     event_time: datetime
     prev_time: datetime | None
     inferred: bool
@@ -100,6 +104,7 @@ class Visit:
         self.stopped = first if first.status == STOPPED_AT else None
         self.before_stopped = before if self.stopped else None
         self.arrival = "pending"        # pending, emitted, unknown
+        self.pos: int | None = None     # rule 12: place in the vehicle's visit history
 
     @property
     def stop_id(self) -> str:
@@ -206,11 +211,13 @@ class VehicleTracker:
         self.counts = _Counts()
         self._seen: set[str] = set()
         self._gone_reason: dict[str, str] = {}
-        self._emitted: dict[tuple, StopEvent] = {}
+        self._emitted: dict[tuple, tuple[int, int, StopEvent]] = {}
         self._suppressed: list[tuple[str, StopEvent, StopEvent]] = []
+        self._history: dict[str, list[str]] = {}   # stop_ids of confirmed visits, per vehicle
         self._cutoff_observed: set[str] = set()
         self._cutoff_moved: set[str] = set()
         self._cutoff = Counter()
+        self._last_event_at: datetime | None = None
 
     # ------------------------------------------------------------ entry points
 
@@ -270,6 +277,7 @@ class VehicleTracker:
             # First stop on this chain: nothing to depart from, and rule 4
             # decides whether its arrival can be known.
             v.current = Visit(o, before=None, entered=v.origin, origin=v.origin)
+            self._record_visit(v.current)
             self._arrival(v.current)
             return
         self._debounce(v, o)
@@ -366,6 +374,7 @@ class VehicleTracker:
             self.counts.chain_breaks[reason] += 1
             new.entered = new.origin = f"break:{reason}"
         v.current, v.candidate = new, None
+        self._record_visit(new)
         self._arrival(new)
 
     def _chain_break(self, left: Visit, new: Visit) -> str | None:
@@ -472,28 +481,53 @@ class VehicleTracker:
         if o.stop_id is not None:
             v.last_stop_id = o.stop_id
 
+    def _record_visit(self, visit: Visit) -> None:
+        """Rule 12: keep the order of a vehicle's confirmed visits in the
+        service day, so a repeat event can be told apart from a revisit."""
+        history = self._history.setdefault(visit.first.vehicle_id, [])
+        visit.pos = len(history)
+        history.append(visit.stop_id)
+
     def _emit(self, event_type: str, visit: Visit, attrs: Observation, *, at: Observation,
               prev: Observation | None, inferred: bool) -> None:
-        """Rule 12: at most one event per (vehicle, trip, stop_id, event_type)
-        in a service day. A later one is suppressed and counted by the cause
-        of its visit's chain (how that chain started)."""
-        ev = StopEvent(
-            service_date=self.service_date, event_type=event_type, vehicle_id=attrs.vehicle_id,
-            route_id=attrs.route_id, direction_id=attrs.direction_id, trip_id=attrs.trip_id,
-            stop_id=visit.stop_id, stop_sequence=attrs.stop_sequence, event_time=at.time,
-            prev_time=prev.time if prev is not None else None, inferred=inferred,
-            received_at=at.received_at, conn=at.conn, seq=at.seq,
-        )
-        key = (ev.vehicle_id, ev.trip_id, ev.stop_id, ev.event_type)
-        kept = self._emitted.get(key)
-        if kept is not None:
-            self._suppressed.append((visit.origin, kept, ev))
-            return
-        self._emitted[key] = ev
+        """Rule 12: events are unique on (vehicle, trip, stop_id, event_type,
+        visit_index) within the service day. A second event for the same
+        (vehicle, trip, stop_id, event_type) is a revisit, kept with the next
+        visit_index, if the vehicle was confirmed at REVISIT_MIN_STOPS or more
+        other stops in between (a round trip that keeps its trip id).
+        Otherwise it is a repeat of the same visit (a long flip): suppressed,
+        and counted by the cause of its visit's chain (how that chain
+        started)."""
+        key = (attrs.vehicle_id, attrs.trip_id, visit.stop_id, event_type)
+        index = 0
+        earlier = self._emitted.get(key)
+        if earlier is not None:
+            index, pos, kept = earlier
+            between = set(self._history[attrs.vehicle_id][pos + 1:visit.pos]) - {visit.stop_id}
+            if len(between) < REVISIT_MIN_STOPS:
+                self._suppressed.append((visit.origin, kept, self._event(
+                    event_type, visit, attrs, at, prev, inferred, index)))
+                return
+            index += 1
+            self.counts.other["revisits"] += 1
+        ev = self._event(event_type, visit, attrs, at, prev, inferred, index)
+        self._emitted[key] = (index, visit.pos, ev)
         self.events.append(ev)
         self.counts.events[event_type + ("_inferred" if inferred else "")] += 1
         if self.cutoff_from is not None and ev.received_at >= self.cutoff_from:
             self._cutoff["events"] += 1
+        if self._last_event_at is None or ev.received_at > self._last_event_at:
+            self._last_event_at = ev.received_at
+
+    def _event(self, event_type: str, visit: Visit, attrs: Observation, at: Observation,
+               prev: Observation | None, inferred: bool, index: int) -> StopEvent:
+        return StopEvent(
+            service_date=self.service_date, event_type=event_type, vehicle_id=attrs.vehicle_id,
+            route_id=attrs.route_id, direction_id=attrs.direction_id, trip_id=attrs.trip_id,
+            stop_id=visit.stop_id, stop_sequence=attrs.stop_sequence, visit_index=index,
+            event_time=at.time, prev_time=prev.time if prev is not None else None,
+            inferred=inferred, received_at=at.received_at, conn=at.conn, seq=at.seq,
+        )
 
     # ------------------------------------------------------------ quality
 
@@ -507,7 +541,7 @@ class VehicleTracker:
             if len(entry["examples"]) < EXAMPLES_PER_CAUSE:
                 entry["examples"].append({
                     "vehicle_id": dup.vehicle_id, "trip_id": dup.trip_id, "stop_id": dup.stop_id,
-                    "event_type": dup.event_type,
+                    "visit_index": dup.visit_index, "event_type": dup.event_type,
                     "kept": _lineage(kept), "suppressed": _lineage(dup),
                 })
         return {
@@ -532,6 +566,7 @@ class VehicleTracker:
                 "changed_stop": len(self._cutoff_moved),
                 "events": self._cutoff["events"],
                 "candidates_discarded": self._cutoff["candidates_discarded"],
+                "last_event_at": _iso(self._last_event_at),
             },
         }
 
@@ -546,8 +581,4 @@ def _iso(ts: datetime | None) -> str | None:
 
 def _lineage(ev: StopEvent) -> dict:
     return {"event_time": _iso(ev.event_time), "prev_time": _iso(ev.prev_time),
-            "conn": ev.conn, "seq": ev.seq}
-
-
-def event_row(ev: StopEvent) -> dict:
-    return asdict(ev)
+            "trip_id": ev.trip_id, "conn": ev.conn, "seq": ev.seq}
