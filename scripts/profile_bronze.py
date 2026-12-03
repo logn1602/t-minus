@@ -31,11 +31,9 @@ from pathlib import Path
 
 import duckdb
 
+from processing.bronze import LOCAL_TZ, SERVICE_DAY_START_HOUR, find_files
+
 STREAM = "vehicles"
-LOCAL_TZ = "America/New_York"
-# Trains run past midnight, so 01:30 belongs to the previous service day.
-# 03:00 local is after the last trains and before the first ones.
-SERVICE_DAY_START_HOUR = 3
 # Days with holiday service, or close to it. Extend as more data comes in.
 HOLIDAYS = {
     date(2026, 11, 26): "Thanksgiving",
@@ -60,19 +58,6 @@ VEHICLE = ('{"id":"VARCHAR",'
 
 
 # ---------------------------------------------------------------- setup
-
-def find_files(root: Path) -> tuple[list[str], list[str]]:
-    """Return (files to read, open files skipped because a .gz copy exists).
-
-    During compression an hour can briefly exist as both part.jsonl and
-    part.jsonl.gz, and rsync may catch that. The .gz is the complete one."""
-    base = Path(root) / f"stream={STREAM}"
-    closed = set(base.glob("date=*/hour=*/part-*.jsonl.gz"))
-    open_files = set(base.glob("date=*/hour=*/part-*.jsonl"))
-    skipped = {p for p in open_files if p.with_name(p.name + ".gz") in closed}
-    files = sorted(closed | (open_files - skipped))
-    return [str(p) for p in files], sorted(str(p) for p in skipped)
-
 
 def connect() -> duckdb.DuckDBPyConnection:
     """An in-memory DuckDB session with the calendar and time helpers."""
@@ -725,7 +710,7 @@ def latency(con) -> dict:
 
 
 def profile(root: Path, min_witness_trips: int = DEFAULT_MIN_WITNESS_TRIPS) -> dict:
-    files, skipped = find_files(root)
+    files, skipped = find_files(root, STREAM)
     if not files:
         raise SystemExit(f"no bronze files for stream={STREAM} under {root}")
     con = connect()
