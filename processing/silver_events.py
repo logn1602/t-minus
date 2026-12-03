@@ -31,6 +31,8 @@ NON_REVENUE = "NON_REVENUE"
 FLIP_WINDOW_S = 60
 MAX_SPEED_MPS = 40
 MIN_JUMP_M = 1000
+# Rule 9: how long a removed vehicle's state is kept in case it comes back.
+REMOVE_GRACE_S = 30
 # Rule 11: how far back from the end of the window the cutoff counters look.
 CUTOFF_WINDOW = timedelta(hours=1)
 # Rule 12: examples kept per cause of a suppressed duplicate.
@@ -116,6 +118,7 @@ class VehicleState:
     last_stop_id: str | None = None
     current: Visit | None = None
     candidate: Visit | None = None
+    removed_at: datetime | None = None   # rule 9: removed, waiting out the grace
 
 
 # ---------------------------------------------------------------- parsing
@@ -185,6 +188,7 @@ class _Counts:
     in_place: Counter = field(default_factory=Counter)
     candidates: Counter = field(default_factory=Counter)
     discarded: Counter = field(default_factory=Counter)
+    removes: Counter = field(default_factory=Counter)
     chain_breaks: Counter = field(default_factory=Counter)
     events: Counter = field(default_factory=Counter)
     other: Counter = field(default_factory=Counter)
@@ -221,7 +225,7 @@ class VehicleTracker:
         elif event == "remove":
             vid = data.get("id") if isinstance(data, dict) else None
             if isinstance(vid, str):
-                self._gone(vid, "remove")
+                self._remove(vid, received_at)
             else:
                 self.counts.set_aside["bad_payload"] += 1
         else:
@@ -230,10 +234,12 @@ class VehicleTracker:
     def finish(self) -> list[StopEvent]:
         """End of the window: drop every vehicle and return the events in order."""
         for vid in sorted(self.vehicles):
-            if vid in self._cutoff_observed:
-                self._cutoff["tracked_at_cutoff"] += 1
-            if self.vehicles[vid].candidate is not None:
-                self._cutoff["candidates_discarded"] += 1
+            v = self.vehicles[vid]
+            if v.removed_at is None:
+                if vid in self._cutoff_observed:
+                    self._cutoff["tracked_at_cutoff"] += 1
+                if v.candidate is not None:
+                    self._cutoff["candidates_discarded"] += 1
             self._gone(vid, "cutoff")
         return sorted(self.events, key=StopEvent.sort_key)
 
@@ -248,7 +254,7 @@ class VehicleTracker:
             self.counts.set_aside["non_revenue"] += 1
             self._gone(o.vehicle_id, "non_revenue")
             return
-        v = self.vehicles.get(o.vehicle_id)
+        v = self._back_after_remove(o)
         if v is None:
             origin = f"after_{self._gone_reason[o.vehicle_id]}" \
                 if o.vehicle_id in self._gone_reason else "first_seen"
@@ -386,17 +392,55 @@ class VehicleTracker:
         self.counts.set_aside["null_stop_rows"] += 1
 
     def _gone(self, vehicle_id: str, reason: str) -> None:
-        """Rule 9: remove, NON_REVENUE, missing from a reset (and the end of
-        the window) drop the vehicle's state with no events. A pending
+        """Rule 9: a final remove, NON_REVENUE, missing from a reset (and the
+        end of the window) drop the vehicle's state with no events. A pending
         candidate is discarded. A vehicle seen again is a first sighting."""
         v = self.vehicles.pop(vehicle_id, None)
         if v is None:
             self.counts.gone[f"{reason}_untracked"] += 1
             return
+        if v.removed_at is not None and reason in ("reset", "cutoff"):
+            # Removed and not back before the next reset or the end of the
+            # window: the remove was final.
+            self.counts.removes["not_back"] += 1
+            reason = "remove"
         self.counts.gone[reason] += 1
         if v.candidate is not None:
             self.counts.discarded[reason] += 1
         self._gone_reason[vehicle_id] = reason
+
+    def _remove(self, vehicle_id: str, received_at: datetime) -> None:
+        """Rule 9, removes: a remove keeps the vehicle's state for
+        REMOVE_GRACE_S instead of dropping it, because the feed often removes
+        a vehicle and adds it back seconds later at the same stop (see
+        _back_after_remove)."""
+        v = self.vehicles.get(vehicle_id)
+        if v is None:
+            self.counts.gone["remove_untracked"] += 1
+        elif v.removed_at is None:
+            v.removed_at = received_at
+
+    def _back_after_remove(self, o: Observation) -> VehicleState | None:
+        """Rule 9, removes: a vehicle seen again within REMOVE_GRACE_S of its
+        remove continues where it was, unless its updated_at is older than
+        its last time (a parked vehicle coming back with an old fix). Later
+        or stale, the remove is final and this is a first sighting. Returns
+        the state to continue, or None."""
+        v = self.vehicles.get(o.vehicle_id)
+        if v is None or v.removed_at is None:
+            return v
+        gap = (o.received_at - v.removed_at).total_seconds()
+        if gap > REMOVE_GRACE_S:
+            outcome = "expired"
+        elif o.updated_at is not None and v.last_time is not None and o.updated_at < v.last_time:
+            outcome = "stale"
+        else:
+            v.removed_at = None
+            self.counts.removes["bridged"] += 1
+            return v
+        self.counts.removes[outcome] += 1
+        self._gone(o.vehicle_id, "remove")
+        return None
 
     def _reset(self, data, conn: str, seq: int, received_at: datetime) -> None:
         """Rule 10: a reset lists the full current state. Tracked vehicles
@@ -476,6 +520,7 @@ class VehicleTracker:
             "in_place": _sorted(c.in_place),
             "candidates": _sorted(c.candidates),
             "candidates_discarded": _sorted(c.discarded),
+            "removes": _sorted(c.removes),
             "chain_breaks": _sorted(c.chain_breaks),
             "other": _sorted(c.other),
             "events": _sorted(c.events),

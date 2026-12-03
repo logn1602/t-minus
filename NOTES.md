@@ -2,6 +2,58 @@
 
 Running log of what was tried, what broke, and why. Newest first.
 
+## 2026-12-03: removes get a 30 s grace
+
+The first version of the silver state machine treated every `remove` as final: drop the
+vehicle, and a later `add` is a first sighting. On a real day that discarded about 700 pending
+departures (12-02), nearly all on Green. So I looked at what removes are.
+
+Re-adds after a remove, service days 11-28 to 12-03 (12-03 partial), by the delay between the
+remove and the add, and what changed across it:
+
+| delay | re-adds | same stop, new trip | same stop, same trip | same trip, ahead | new trip, other stop |
+|---|---|---|---|---|---|
+| up to 10 s | 4,978 | 3,737 | 984 | 50 | 205 |
+| 10 to 30 s | 2,312 | 1,363 | 670 | 85 | 194 |
+| 30 to 60 s | 508 | 177 | 82 | 32 | 216 |
+| 60 to 120 s | 279 | 79 | 13 | 17 | 167 |
+| over 120 s | 580 | 33 | 10 | 22 | 509 |
+
+(A handful of "same trip, not ahead" rows are left out: 12 in total.) 84% come back within
+30 s, almost always at the same stop, usually with a new trip id. It looks like the feed
+reassigns trips on Green by removing the vehicle and adding it back. Past 30 s the mix turns
+into "new trip somewhere else", which breaks the chain anyway, so a longer grace buys little.
+
+Rule 9 now: a remove keeps the vehicle's state for `REMOVE_GRACE_S = 30`. Back within that, the
+vehicle continues, and the normal rules handle the trip change (same stop: trip change in place;
+other stop: chain break). Back later, or never, the remove is final. One guard: a re-add whose
+`updated_at` is older than the vehicle's last time is a first sighting even inside the grace
+(the parked-vehicle-with-old-fix case from the profile). That only fired twice; the stale
+re-adds in the profile mostly come after long removes, which expire anyway.
+
+Over all 7 service days in bronze: 7,405 removes bridged, 1,401 expired, 1,720 not back before a reset or the
+end of the window, 2 stale. Pending departures lost to removes went from 3,307 to 892, and
+arrivals that can't be known from 8,753 to 7,910.
+
+Green events per service day, before and after:
+
+| service date | arrivals before | after | departures before | after |
+|---|---|---|---|---|
+| 11-27 (evening) | 3,884 | 3,906 | 3,786 | 3,875 |
+| 11-28 | 17,811 | 18,026 | 17,338 | 17,758 |
+| 11-29 | 15,678 | 15,787 | 15,262 | 15,621 |
+| 11-30 | 21,130 | 21,257 | 20,553 | 21,002 |
+| 12-01 | 21,657 | 21,827 | 21,016 | 21,518 |
+| 12-02 | 21,407 | 21,538 | 20,725 | 21,210 |
+| 12-03 (partial) | 8,897 | 8,988 | 8,604 | 8,823 |
+
+Arrivals include inferred ones. Departures go up 2 to 2.5% a day, arrivals about 0.6 to 1.2%.
+That's smaller than I first expected: about 1,870 Green visits ended in a remove on 12-02, but
+before the change a re-add at the same stop opened a fresh visit that still departed normally.
+What was really lost was the departure pending when the remove came, and the arrival when the
+re-add was already STOPPED_AT. Other routes barely move (Red, Orange, Blue and Mattapan have
+about 300 removes in 6 days).
+
 ## 2026-12-03: thresholds for silver
 
 Two numbers silver needs: how long to wait before believing a stop change (flip-backs), and

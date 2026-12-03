@@ -291,7 +291,48 @@ def test_rule8_null_stop_rows_keep_state_and_emit_nothing():
 
 # ---------------------------------------------------------------- rule 9: gone
 
-def test_rule9_remove_drops_state_and_a_stale_re_add_is_a_first_sighting():
+def test_rule9_remove_bridged_within_the_grace_continues_the_visit():
+    f = Feed("aaaaaaaa", MON)
+    f.reset(0, f.v("v1", "STOPPED_AT", 10, 0), f.v("v2", "INCOMING_AT", 10, 0, trip="t1"))
+    f.update(5, f.v("v2", "STOPPED_AT", 10, 5, trip="t1"))
+    f.update(10, f.v("v1", "IN_TRANSIT_TO", 20, 10))           # candidate s20
+    f.remove(15, "v1")
+    f.remove(16, "v2")
+    f.add(20, f.v("v1", "IN_TRANSIT_TO", 20, 20))              # 5 s later: carries on
+    f.add(21, f.v("v2", "STOPPED_AT", 10, 21, trip="t2"))      # same stop, new trip
+    f.update(30, f.v("v2", "IN_TRANSIT_TO", 20, 30, trip="t2"))
+    f.update(90, f.v("v1", "STOPPED_AT", 20, 90))
+    f.update(100, f.v("v2", "STOPPED_AT", 20, 100, trip="t2"))
+    events, q = track(f)
+    assert [(e.vehicle_id, e.trip_id) + b for e, b in zip(events, brief(events))] == [
+        ("v2", "t1", "arrival", "s10", 5, 0),
+        ("v1", "t1", "departure", "s10", 10, 0),
+        ("v2", "t2", "departure", "s10", 30, 21),
+        ("v1", "t1", "arrival", "s20", 90, 20),
+        ("v2", "t2", "arrival", "s20", 100, 30),
+    ]
+    assert q["removes"] == {"bridged": 2}
+    assert q["first_sightings"] == {"first_seen": 2}
+    assert q["in_place"] == {"trip_changed": 1}
+    assert "remove" not in q["gone"]
+
+
+def test_rule9_remove_expires_after_the_grace():
+    f = Feed("aaaaaaaa", MON)
+    f.reset(0, v(f, "STOPPED_AT", 10, 0))
+    f.update(10, v(f, "IN_TRANSIT_TO", 20, 10))
+    f.remove(15, "v1")
+    f.add(46, v(f, "IN_TRANSIT_TO", 20, 46))          # 31 s after the remove
+    f.update(120, v(f, "STOPPED_AT", 20, 120))
+    events, q = track(f)
+    assert brief(events) == [("arrival", "s20", 120, 46)]
+    assert q["removes"] == {"expired": 1}
+    assert q["gone"]["remove"] == 1
+    assert q["candidates_discarded"] == {"remove": 1}
+    assert q["first_sightings"] == {"after_remove": 1, "first_seen": 1}
+
+
+def test_rule9_stale_re_add_within_the_grace_is_a_first_sighting():
     f = Feed("aaaaaaaa", MON)
     f.reset(0, v(f, "STOPPED_AT", 10, 0))
     f.update(10, v(f, "IN_TRANSIT_TO", 20, 10))
@@ -301,9 +342,24 @@ def test_rule9_remove_drops_state_and_a_stale_re_add_is_a_first_sighting():
     f.update(100, v(f, "STOPPED_AT", 30, 100))
     events, q = track(f)
     assert brief(events) == [("departure", "s20", 30, -3600), ("arrival", "s30", 100, 30)]
+    assert q["removes"] == {"stale": 1}
     assert q["first_sightings"] == {"after_remove": 1, "first_seen": 1}
     assert q["candidates_discarded"] == {"remove": 1}
     assert q["other"]["arrivals_unknown"] == 2
+
+
+def test_rule9_remove_not_followed_by_a_return_is_final():
+    f = Feed("aaaaaaaa", MON)
+    f.reset(0, f.v("v1", "STOPPED_AT", 10, 0), f.v("v2", "STOPPED_AT", 10, 0))
+    f.update(10, f.v("v1", "IN_TRANSIT_TO", 20, 10))
+    f.remove(15, "v1")
+    f.remove(16, "v2")
+    f.reset(20)                                        # v2 never back before the reset
+    events, q = track(f)
+    assert events == []
+    assert q["removes"] == {"not_back": 2}
+    assert q["gone"] == {"remove": 2}
+    assert q["candidates_discarded"] == {"remove": 1}
 
 
 def test_rule9_non_revenue_is_treated_as_gone():
