@@ -8,8 +8,9 @@ For each service date D this writes, replacing whatever was there:
     <out>/stop_events_quality/service_date=D.json
 
 Rerunning over the same bronze gives byte-identical files (for the same
-pyarrow version). A day whose bronze does not yet reach past its window is
-marked "complete": false in its quality file; rerun it once it does.
+pyarrow version). A day whose window bronze does not cover on both sides
+(collection started during it, or has not got past it yet) is marked
+"complete": false in its quality file.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from processing import silver_events as se
-from processing.bronze import ReadStats, latest_hour, read_events, service_dates_in, service_window
+from processing.bronze import ReadStats, hour_range, read_events, service_dates_in, service_window
 
 UTC_US = pa.timestamp("us", tz="UTC")
 SCHEMA = pa.schema([
@@ -65,11 +66,12 @@ def build_day(root: Path, out: Path, service_date: date) -> dict:
         tracker.feed(rec, received_at)
     events = tracker.finish()
 
-    newest = latest_hour(root)
+    hours = hour_range(root)
     quality = tracker.quality()
     quality["read"] = stats.as_dict()
     quality["window"] = {"start": start.isoformat(), "end": end.isoformat()}
-    quality["complete"] = newest is not None and newest >= end
+    # Covered if bronze has an hour before the window and one after it.
+    quality["complete"] = hours is not None and hours[0] < start and hours[1] >= end
     quality["thresholds"] = {
         "FLIP_WINDOW_S": se.FLIP_WINDOW_S, "MAX_SPEED_MPS": se.MAX_SPEED_MPS,
         "MIN_JUMP_M": se.MIN_JUMP_M, "REMOVE_GRACE_S": se.REMOVE_GRACE_S,

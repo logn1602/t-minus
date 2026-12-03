@@ -10,8 +10,9 @@ DAY = date(2026, 11, 30)
 
 
 def bronze(root, complete=True):
-    """A small run on 11-30 (Monday 09:00 Boston), plus, if complete, one
-    line from the next service day so the 11-30 window counts as finished."""
+    """A small run on 11-30 (Monday 09:00 Boston), plus, if complete, a line
+    from the service day before and one from the day after, so bronze covers
+    the whole 11-30 window."""
     f = Feed("aaaaaaaa", MON)
     f.reset(0, f.v("v1", "STOPPED_AT", 10, 0), f.v("v2", "INCOMING_AT", 10, 0, route="Green-B"))
     f.update(5, f.v("v2", "STOPPED_AT", 10, 5, route="Green-B"))
@@ -21,8 +22,10 @@ def bronze(root, complete=True):
     f.update(95, f.v("v1", "STOPPED_AT", 30, 95))
     write_part(root, MON, "part-0", f.lines)
     if complete:
-        nxt = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
-        write_part(root, nxt, "part-0", Feed("bbbbbbbb", nxt).remove(0, "v1").lines)
+        before = datetime(2026, 11, 30, 8, tzinfo=timezone.utc)     # 03:00 Boston: 11-29
+        write_part(root, before, "part-0", Feed("cccccccc", before).remove(0, "v1").lines)
+        after = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)       # 04:00 Boston: 12-01
+        write_part(root, after, "part-0", Feed("bbbbbbbb", after).remove(0, "v1").lines)
 
 
 def table(out):
@@ -75,8 +78,12 @@ def test_quality_file(tmp_path):
                                 "last_event_at"}
 
 
-def test_day_without_bronze_past_its_window_is_partial(tmp_path):
+def test_day_not_covered_on_both_sides_is_partial(tmp_path):
     bronze(tmp_path / "bronze", complete=False)
+    assert build_day(tmp_path / "bronze", tmp_path / "silver", DAY)["complete"] is False
+    after = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+    write_part(tmp_path / "bronze", after, "part-0", Feed("bbbbbbbb", after).remove(0, "v1").lines)
+    # still partial: collection started during the day
     assert build_day(tmp_path / "bronze", tmp_path / "silver", DAY)["complete"] is False
 
 
@@ -107,10 +114,12 @@ def test_cli_builds_every_service_date(tmp_path, capsys):
     assert main(["--root", str(tmp_path / "bronze"), "--out", str(tmp_path / "silver"),
                  "--all"]) == 0
     built = sorted(p.name for p in (tmp_path / "silver" / "stop_events").iterdir())
-    assert built == ["service_date=2026-11-30", "service_date=2026-12-01"]
+    assert built == ["service_date=2026-11-29", "service_date=2026-11-30",
+                     "service_date=2026-12-01"]
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0].startswith("2026-11-30  arrivals 2 (+1 inferred)  departures 2")
-    assert lines[1].endswith("s") and "PARTIAL" in lines[1]
+    assert "PARTIAL" in lines[0] and "PARTIAL" in lines[2]
+    assert lines[1].startswith("2026-11-30  arrivals 2 (+1 inferred)  departures 2")
+    assert "complete" in lines[1]
 
 
 def test_cli_without_bronze_fails(tmp_path, capsys):
