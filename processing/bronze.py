@@ -73,6 +73,13 @@ def service_dates_in(root: Path, stream: str = "vehicles") -> list[date]:
     return sorted({service_date_of(h) for h in hours})
 
 
+def latest_hour(root: Path, stream: str = "vehicles") -> datetime | None:
+    """UTC start of the newest hour partition with a bronze file."""
+    files, _ = find_files(root, stream)
+    hours = [h for h in map(_partition_hour, files) if h is not None]
+    return max(hours) if hours else None
+
+
 # ---------------------------------------------------------------- reading
 
 @dataclass
