@@ -276,8 +276,50 @@ def test_null_stop_runs_and_what_surrounds_them(tmp_path):
                    ("last stop of trip", "first stop of trip", "trip changed"): 1}
 
 
+def test_flip_backs_in_both_directions_on_one_trip_only(tmp_path):
+    f = Feed("aaaaaaaa", MON)
+    f.reset(0, f.v("v1", "STOPPED_AT", 10, -5), f.v("v2", "STOPPED_AT", 30, -5),
+            f.v("v3", "STOPPED_AT", 10, -5, trip="t3"))
+    f.update(10, f.v("v1", "INCOMING_AT", 20, 6))     # ahead to 20
+    f.update(11, f.v("v2", "STOPPED_AT", 20, 7))      # back to 20
+    f.update(12, f.v("v3", "INCOMING_AT", 20, 8, trip="t4"))
+    f.update(14, f.v("v2", "STOPPED_AT", 30, 10))     # and ahead again, 3 s away
+    f.update(15, f.v("v1", "INCOMING_AT", 20, 10))
+    f.update(20, f.v("v1", "STOPPED_AT", 10, 16))     # back at 10, 10 s away
+    f.update(22, f.v("v3", "STOPPED_AT", 10, 18, trip="t4"))  # trip changed: not a flip
+    f.update(30, f.v("v1", "IN_TRANSIT_TO", 20, 26))
+    f.update(40, f.v("v1", "STOPPED_AT", 20, 36))     # 10, 20, 10, 20 counts once
+
+    fb = by_key(run(tmp_path, f)["flip_backs"]["by_pattern"], "pattern")
+    assert set(fb) == {"ahead and back", "back and ahead"}
+    ahead = fb["ahead and back"]
+    assert (ahead["n"], ahead["obs_p50"], ahead["over_30s"]) == (1, 2, 0)
+    assert ahead["p50"] == pytest.approx(10)
+    assert fb["back and ahead"]["p50"] == pytest.approx(3)
+
+
+def test_implied_speed_at_stop_changes(tmp_path):
+    # 0.001 degrees of latitude is about 111.2 m
+    f = Feed("aaaaaaaa", MON)
+    f.reset(0, f.v("v1", "STOPPED_AT", 10, 0, lat=42.0, lon=-71.0),
+            f.v("v2", "STOPPED_AT", 10, 0))
+    f.update(10, f.v("v1", "IN_TRANSIT_TO", 20, 10, lat=42.001, lon=-71.0))   # 11 m/s
+    f.update(11, f.v("v2", "IN_TRANSIT_TO", 20, 11))                          # no position
+    f.update(20, f.v("v1", "STOPPED_AT", 20, 20, lat=42.0015, lon=-71.0))
+    f.update(30, f.v("v1", "IN_TRANSIT_TO", 30, 30, lat=42.0115, lon=-71.0))  # 111 m/s
+
+    sp = run(tmp_path, f)["speeds"]
+    row = by_key(sp["by_size"], "skipped")["0"]
+    assert (row["pairs"], row["no_position"], row["no_time_gap"]) == (3, 1, 0)
+    assert (row["over_25"], row["over_35"], row["over_50"]) == (1, 1, 1)
+    assert row["max_mps"] == pytest.approx(111.2, abs=0.5)
+    assert [(r["vehicle_id"], r["from_seq"], r["to_seq"]) for r in sp["fastest"]] \
+        == [("v1", 20, 30), ("v1", 10, 20)]
+
+
 def test_report_is_the_same_on_every_run(tmp_path):
     write_gz(tmp_path, "part-0", skip_feed().lines)
     first = render(profile(tmp_path))
     assert first == render(profile(tmp_path))
     assert "## 8. Rows with no stop" in first
+    assert "## 10. Implied speed at stop changes" in first

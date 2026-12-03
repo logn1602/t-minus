@@ -2,6 +2,50 @@
 
 Running log of what was tried, what broke, and why. Newest first.
 
+## 2026-12-03: thresholds for silver
+
+Two numbers silver needs: how long to wait before believing a stop change (flip-backs), and
+what implied speed means "position correction, not travel". Both now come from
+`scripts/profile_bronze.py` sections 9 and 10, same data as the profile below.
+
+### Flip-backs
+
+Stop A, then a neighbouring stop B, then A again, on one trip with nothing in between. Time
+away = first observation at B to the first one back at A.
+
+| pattern | n | p50 s | p90 s | p95 s | p99 s | max s | over 30 s | over 60 s |
+|---|---|---|---|---|---|---|---|---|
+| ahead and back | 2,106 | 7 | 17 | 27 | 100 | 747 | 97 | 55 |
+| back and ahead | 53 | 18 | 326 | 525 | 674 | 791 | 24 | 16 |
+
+- Ahead and back is the common one: Red 1,564, Orange 500, everything else under 25. Usually a
+  single observation at B.
+- My first query also counted A, B, A, B as "back and ahead" (the vehicle snaps back to A and
+  then really leaves). That doubled the second row with fake long tails, so it is excluded.
+- Blue's few flips are slow (p50 46 s, 22 flips). Not enough to set the window from.
+
+`FLIP_WINDOW_S = 60`: covers 2,051 of 2,106 (97.4%). The cost of a longer window in batch is
+small (a candidate only waits until the vehicle reaches a further stop or the window passes), so
+I went past p95. The 55 longer flips will show up in silver as sequence-drop chain breaks and
+duplicate suppressions, which get counted.
+
+### Implied speed
+
+Straight-line distance between the last position at one stop and the first at the next, over
+the `updated_at` gap. No skipped stop: p50 2.3 m/s, p99 16 m/s, p99.9 59 m/s. Of 217k
+advances, 532 are over 50 m/s.
+
+Most of the fast ones are not relocations. 422 of the 50 to 100 m/s pairs moved less than 200 m,
+and on Green B, C and D the distance is the same 177.0 m almost every time, in about 3 s, always
+from STOPPED_AT. That's the feed snapping the position between two fixed points, not travel.
+Real relocations are kilometres: 121 pairs moved over 2 km at more than 50 m/s, 70 of them at
+more than 300 m/s (13 km in 1 s on Green-D is the top).
+
+Rule: relocation if the move is over `MIN_JUMP_M = 1000` and faster than `MAX_SPEED_MPS = 40`
+(about 145 km/h, well above any line speed). That flags 148 advances: 83 with no skipped stop,
+14 skipping one, 8 skipping two, and 43 of the 387 skipping three or more. 38 of the 148 are on
+`ADDED-` trips. Only 6 more advances over 1 km sit between 25 and 40 m/s.
+
 ## 2026-12-03: bronze vehicle profile
 
 Before writing silver I wanted real numbers on how the vehicles feed behaves.
