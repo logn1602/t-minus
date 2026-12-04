@@ -1,0 +1,12 @@
+# Local DuckDB. Marts are written as Parquet under GOLD_DIR; the DuckDB file
+# holds the staging and intermediate views and views over the Parquet files.
+t_minus:
+  target: local
+  outputs:
+    local:
+      type: duckdb
+      path: "{{ env_var('GOLD_DUCKDB', 'data/gold/gold.duckdb') }}"
+      external_root: "{{ env_var('GOLD_DIR', 'data/gold') }}"
+      threads: 4
+      settings:
+        TimeZone: UTC
