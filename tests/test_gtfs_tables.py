@@ -1,10 +1,12 @@
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pyarrow.parquet as pq
 
 from processing import gtfs_snapshots
-from processing.gtfs_tables import ORDER_SCHEMA, STOPS_SCHEMA, build_tables, main
+from processing.gtfs_tables import (
+    ORDER_SCHEMA, SERVICE_DAYS_SCHEMA, STOPS_SCHEMA, build_tables, main,
+)
 from tests.gtfs_fixtures import FILES, write_gtfs
 
 NOW = datetime(2026, 12, 3, 22, 0, tzinfo=timezone.utc)
@@ -114,6 +116,39 @@ def test_odd_patterns_are_counted(tmp_path):
     assert order(out).to_pylist()[0]["parent_station_ids"] == ["place-g", "h0"]
 
 
+def service_days(out):
+    return pq.read_table(out / "service_days" / f"snapshot={SID}" / "part-0.parquet")
+
+
+def test_service_days_list_the_services_running_each_date(tmp_path):
+    out = tmp_path / "ref"
+    q = build_tables(kept(tmp_path).path, out)
+    t = service_days(out)
+    assert t.schema == SERVICE_DAYS_SCHEMA
+    rows = t.to_pylist()
+    on = lambda d: [(r["route_id"], r["service_id"], r["typicality"]) for r in rows
+                    if r["service_date"] == d]
+
+    assert on(date(2026, 11, 26)) == [("Green-X", "h1", 3), ("Red", "h1", 3)]     # Thanksgiving
+    assert on(date(2026, 11, 27)) == [("Green-X", "s1", 1), ("Red", "s1", 1)]
+    assert on(date(2026, 11, 28)) == [("Green-X", "s2", 1), ("Red", "s2", 1)]     # Saturday
+    assert on(date(2026, 12, 1)) == [("Green-X", "m1", 4), ("Green-X", "s1", 1), ("Red", "s1", 1)]
+    assert rows[0]["service_description"] == "Holiday (Sunday schedule)"
+    assert {r["route_id"] for r in rows} == {"Red", "Green-X"}                     # no bus
+    assert (rows[0]["service_date"], rows[-1]["service_date"]) == (date(2026, 11, 26), date(2027, 4, 3))
+    # 129 days with 2 rows each, plus Green-X's modified service on 12-01
+    assert q["service_days"] == {"rows": 259, "services": 4, "services_without_attributes": [],
+                                 "by_typicality": {"1": 256, "3": 2, "4": 1},
+                                 "files_missing": [], "unknown_exception_type": 0}
+
+
+def test_service_days_without_a_calendar_is_empty_and_says_so(tmp_path):
+    out = tmp_path / "ref"
+    q = build_tables(kept(tmp_path, calendar=None, calendar_dates=None).path, out)
+    assert service_days(out).num_rows == 0
+    assert q["service_days"]["files_missing"] == ["calendar.txt", "calendar_dates.txt"]
+
+
 def test_rebuild_is_byte_identical_and_replaces_the_partition(tmp_path):
     snap = kept(tmp_path)
     a, b = tmp_path / "a", tmp_path / "b"
@@ -126,6 +161,7 @@ def test_rebuild_is_byte_identical_and_replaces_the_partition(tmp_path):
     assert [str(f) for f in files] == [
         f"quality/snapshot={SID}.json",
         f"route_stop_order/snapshot={SID}/part-0.parquet",
+        f"service_days/snapshot={SID}/part-0.parquet",
         f"stops/snapshot={SID}/part-0.parquet",
     ]
     for f in files:
@@ -156,7 +192,7 @@ def test_fetch_build_builds_tables_only_for_a_new_snapshot(tmp_path, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].startswith("new snapshot ") and " patterns 6 " in lines[1]
     built = list(out.rglob("*.parquet"))
-    assert len(built) == 2
+    assert len(built) == 3
 
     assert gtfs_snapshots.main(args) == 0
     assert capsys.readouterr().out.startswith("same bytes as ")
