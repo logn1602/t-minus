@@ -1,0 +1,73 @@
+version: 2
+
+models:
+  - name: service_days
+    description: One row per silver service date, with its snapshot and baseline status.
+    columns:
+      - name: service_date
+        data_tests: [unique, not_null]
+      - name: snapshot_id
+        description: ADR 0002. A complete day with no snapshot fails here, so gold stops rather than guess.
+        data_tests:
+          - not_null:
+              config:
+                where: "complete"
+      - name: baseline_status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [included, partial, no_snapshot, no_calendar, holiday]
+
+  - name: station_arrivals
+    description: Silver arrivals on complete days at their parent station (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+    columns:
+      - name: service_date
+        data_tests: [not_null]
+      - name: snapshot_id
+        data_tests: [not_null]
+      - name: vehicle_id
+        data_tests: [not_null]
+      - name: route_id
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: "{{ var('routes') }}"
+      - name: direction_id
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
+      - name: parent_station
+        description: Null only for a stop_id missing from the snapshot (counted in gold_quality).
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
+      - name: branch_unresolved
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [trunk_only, conflict, off_pattern]
+      - name: arrival_time
+        data_tests: [not_null]
+      - name: arrival_estimate
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [event_time, prev_time]
+      - name: window_s
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: 86400

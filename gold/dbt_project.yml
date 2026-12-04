@@ -23,6 +23,8 @@ vars:
   # Two arrivals of different vehicles this close at one station, route,
   # direction and branch are one train reported twice (ADR 0003).
   coupled_s: 10
+  # Routes gold expects (accepted_values tests). Tests pass their own.
+  routes: [Red, Orange, Blue, Green-B, Green-C, Green-D, Green-E, Mattapan]
 
 models:
   t_minus:
