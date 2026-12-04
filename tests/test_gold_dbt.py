@@ -124,6 +124,77 @@ def test_each_trip_gets_the_one_pattern_that_fits_its_stations(built):
         "t8": (None, "conflict"),      # Gamma and Delta on one trip
         "x1": ("Green-X-1-0", None), "x2": ("Green-X-1-0", None),
         "x3": ("Green-X-1-0", None), "x4": ("Green-X-1-0", None),
+        "x5": ("Green-X-1-0", None), "x6": ("Green-X-1-0", None), "x7": ("Green-X-1-0", None),
     }
     off = [(r["vehicle_id"], r["stop_id"]) for r in arrivals if not r["on_branch"]]
     assert sorted(off) == [("v12", "c0"), ("v12", "d0"), ("v5", "a1"), ("v5", "b0"), ("v7", "g0")]
+
+
+# headways
+
+def headway_rows(built, day=D30):
+    return {(r["parent_station"], r["branch"], r["vehicle_id"]): r
+            for r in rows(built, "headways") if r["service_date"] == day}
+
+
+def test_headways_per_station_and_branch_measured_from_the_previous_kept_arrival(built):
+    got = {k: (r["prev_vehicle_id"], r["headway_s"]) for k, r in headway_rows(built).items()}
+    assert got == {
+        ("place-a", "Red-1-0", "v2"): ("v1", 600),
+        ("place-a", "Red-3-0", "v4"): ("v3", 600),
+        ("place-a", "Red-3-0", "v6"): ("v4", 600),
+        ("place-b", "Red-1-0", "v2"): ("v1", 600),   # v1's berth repeat at b1 is not a train
+        ("place-b", "Red-3-0", "v4"): ("v3", 600),
+        ("place-c", "Red-1-0", "v2"): ("v1", 600),
+        ("place-d", "Red-3-0", "v4"): ("v3", 600),
+        ("place-d", "Red-3-0", "v6"): ("v4", 600),
+        # v9, v11, v14 and v16 are dropped as coupled: measured from the first of each pair
+        ("place-g", "Green-X-1-0", "v10"): ("v8", 600),
+        ("place-g", "Green-X-1-0", "v13"): ("v10", 600),
+        ("place-g", "Green-X-1-0", "v15"): ("v13", 600),
+        ("place-h", "Green-X-1-0", "v10"): ("v8", 600),
+        ("place-h", "Green-X-1-0", "v11"): ("v10", 100),
+        ("place-h", "Green-X-1-0", "v13"): ("v11", 500),
+        ("place-h", "Green-X-1-0", "v15"): ("v13", 600),
+    }
+
+
+def test_a_headway_from_an_inferred_arrival_says_so(built):
+    h = headway_rows(built)[("place-b", "Red-1-0", "v2")]
+    assert (h["arrival_estimate"], h["inferred_any"], h["max_window_s"]) == ("prev_time", True, 40)
+    assert h["arrival_time"] == T0 + timedelta(seconds=720)
+
+
+def test_headways_spanning_an_unresolved_train_are_flagged(built):
+    flagged = {k: r["spanned_vehicle_ids"] for k, r in headway_rows(built).items() if r["spans_excluded"]}
+    assert flagged == {
+        # v5 was only seen at Alpha and Beta: it belongs to one branch, so both are flagged
+        ("place-a", "Red-1-0", "v2"): ["v5"],
+        ("place-a", "Red-3-0", "v4"): ["v5"],
+        ("place-b", "Red-1-0", "v2"): ["v5"],
+        ("place-b", "Red-3-0", "v4"): ["v5"],
+        ("place-d", "Red-3-0", "v6"): ["v12"],   # conflict trip, between v4 and v6 at Delta
+    }
+    assert not any(r["spans_excluded"] for d in (D24, D01) for r in headway_rows(built, d).values())
+
+
+def test_hour_of_week_is_the_boston_clock_hour_from_monday(built):
+    assert {r["service_date"]: r["hour_of_week"] for r in rows(built, "headways")} == {
+        D24: 32, D30: 8, D01: 32,   # 08:00 Tuesday, Monday, Tuesday
+    }
+
+
+def test_every_dropped_coupled_pair_is_checked_for_persistence(built):
+    cols = ["parent_station", "kept_vehicle_id", "vehicle_id", "gap_s", "persistence",
+            "next_station", "next_gap_s", "prev_station", "prev_gap_s", "persistent"]
+    pairs = sorted(tuple(r[c] for c in cols) for r in rows(built, "coupled_pairs"))
+    assert pairs == [
+        # v11 reaches Aitch 100 s after v10: two trains that met at Gee
+        ("place-g", "v10", "v11", 6, "apart", "place-h", 100, None, None, False),
+        ("place-g", "v13", "v14", 0, "same_trip", "place-h", 3, None, None, True),
+        ("place-g", "v15", "v16", 5, "no_other_arrival", None, None, None, None, False),
+        # different trip_ids, together at the next station
+        ("place-g", "v8", "v9", 5, "next_station", "place-h", 4, None, None, True),
+        ("place-h", "v13", "v14", 3, "same_trip", None, None, "place-g", 0, True),
+        ("place-h", "v8", "v9", 4, "previous_station", None, None, "place-g", 5, True),
+    ]

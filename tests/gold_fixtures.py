@@ -51,11 +51,15 @@ MAIN = [
     ("v4", "Red", 0, "t4", [("a1", 900), ("b0", 1020), ("d0", 1200)]),
     ("v6", "Red", 0, "t6", [("a1", 1500), ("d0", 1800)]),                         # skips Beta
     ("v7", "Red", 0, "t7", [("g0", 2000)]),                                       # off pattern
-    ("v12", "Red", 0, "t8", [("c0", 2100), ("d0", 2400)]),                        # both branches: conflict
+    ("v12", "Red", 0, "t8", [("c0", 1000), ("d0", 1300)]),                        # both branches: conflict
     ("v8", "Green-X", 0, "x1", [("g0", 100), ("h0", 400)]),
     ("v9", "Green-X", 0, "x2", [("g0", 105), ("h0", 404)]),                       # coupled with v8
     ("v10", "Green-X", 0, "x3", [("g0", 700), ("h0", 1000)]),
     ("v11", "Green-X", 0, "x4", [("g0", 706), ("h0", 1100)]),                     # with v10 at Gee only
+    ("v13", "Green-X", 0, "x5", [("g0", 1300), ("h0", 1600)]),
+    ("v14", "Green-X", 0, "x5", [("g0", 1300), ("h0", 1603)]),                    # coupled, same trip
+    ("v15", "Green-X", 0, "x6", [("g0", 1900), ("h0", 2200)]),
+    ("v16", "Green-X", 0, "x7", [("g0", 1905)]),                                  # coupled, nothing to check
 ]
 
 DAYS = {

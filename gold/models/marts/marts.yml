@@ -71,3 +71,53 @@ models:
               arguments:
                 min_value: 0
                 max_value: 86400
+
+  - name: headways
+    description: Time between consecutive kept arrivals per station, route, direction and branch (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+    columns:
+      - name: snapshot_id
+        data_tests: [not_null]
+      - name: branch
+        data_tests: [not_null]
+      - name: parent_station
+        data_tests: [not_null]
+      - name: prev_arrival_time
+        data_tests: [not_null]
+      - name: headway_s
+        data_tests: [not_null, positive]
+      - name: hour_of_week
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: 167
+      - name: spans_excluded
+        data_tests: [not_null]
+
+  - name: coupled_pairs
+    description: Every arrival the coupled rule drops, with the arrival kept and the persistence check (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+    columns:
+      - name: gap_s
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: "{{ var('coupled_s') }}"
+      - name: persistence
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [same_trip, next_station, previous_station, apart, no_other_arrival]
+      - name: persistent
+        data_tests: [not_null]

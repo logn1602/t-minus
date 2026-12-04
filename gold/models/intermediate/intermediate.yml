@@ -28,3 +28,19 @@ models:
           - not_null:
               config:
                 where: "branch_unresolved is null"
+
+  - name: int_vehicle_steps
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+
+  - name: int_headway_arrivals
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+    columns:
+      - name: coupled
+        data_tests: [not_null]
+
