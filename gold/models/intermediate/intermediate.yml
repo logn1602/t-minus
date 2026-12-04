@@ -1,0 +1,51 @@
+version: 2
+
+models:
+  - name: int_service_date_snapshot
+    columns:
+      - name: service_date
+        data_tests: [unique, not_null]
+
+  - name: int_arrivals
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+
+  - name: int_trip_branch
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, route_id, direction_id]
+    columns:
+      - name: branch_unresolved
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [trunk_only, conflict, off_pattern]
+      - name: branch
+        data_tests:
+          - not_null:
+              config:
+                where: "branch_unresolved is null"
+
+  - name: int_vehicle_steps
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+
+  - name: int_headway_arrivals
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+    columns:
+      - name: coupled
+        data_tests: [not_null]
+
+  - name: int_pattern_adjacency
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [snapshot_id, route_id, direction_id, from_station, to_station]

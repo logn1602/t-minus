@@ -6,6 +6,11 @@ platform, two track stop_ids and an entrance. Green-X (light rail) has a
 typical pattern in direction 0 but only a canonical one and a diversion in
 direction 1. Bus1 is a bus route. stop_times rows are out of order, and
 r1-0 uses stop_sequence 1, 9, 10 so a text sort would get it wrong.
+
+Calendar: s1 runs weekdays and s2 weekends, 2026-11-26 to 2027-04-03.
+Thanksgiving (Thu 11-26) swaps s1 for the holiday service h1 (typicality 3),
+and on Tue 12-01 Green-X also has m1, a planned modified service
+(typicality 4). b1 is the bus service.
 """
 
 import textwrap
@@ -78,7 +83,32 @@ FILES = {
         Green-X,s1,g-0,0,Green-X-1-0
         Green-X,s1,g-1,1,Green-X-1-1
         Green-X,s1,g-4-1,1,Green-X-4-1
-        Bus1,s1,bus-0,0,Bus1-0
+        Bus1,b1,bus-0,0,Bus1-0
+        Red,s2,r1-0-w,0,Red-1-0
+        Green-X,s2,g-0-w,0,Green-X-1-0
+        Red,h1,r1-0-h,0,Red-1-0
+        Green-X,h1,g-0-h,0,Green-X-1-0
+        Green-X,m1,g-0-m,0,Green-X-1-0
+        """,
+    "calendar.txt": """
+        service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+        s1,1,1,1,1,1,0,0,20261126,20270403
+        s2,0,0,0,0,0,1,1,20261126,20270403
+        b1,1,1,1,1,1,1,1,20261126,20270403
+        """,
+    "calendar_dates.txt": """
+        service_id,date,exception_type
+        s1,20261126,2
+        h1,20261126,1
+        m1,20261201,1
+        """,
+    "calendar_attributes.txt": """
+        service_id,service_description,service_schedule_name,service_schedule_type,service_schedule_typicality
+        s1,Weekday schedule,Weekday,Weekday,1
+        s2,Weekend schedule,Weekend,Saturday,1
+        h1,Holiday (Sunday schedule),Thanksgiving Day,Sunday,3
+        m1,Weekday schedule (modified service),Weekday,Weekday,4
+        b1,Bus schedule,Weekday,Weekday,1
         """,
     "stop_times.txt": """
         trip_id,arrival_time,departure_time,stop_id,stop_sequence

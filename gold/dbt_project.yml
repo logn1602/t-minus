@@ -1,0 +1,43 @@
+# Gold layer: station arrivals, headways, segment travel times, baselines.
+# Run from the repository root:
+#   mkdir -p data/gold
+#   dbt build --project-dir gold --profiles-dir gold
+# Decisions are in docs/decisions/0003-gold-arrival-times-and-metrics.md.
+
+name: t_minus
+version: "1.0.0"
+config-version: 2
+profile: t_minus
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+clean-targets: ["target", "logs"]
+
+flags:
+  send_anonymous_usage_stats: false
+
+vars:
+  # Root of the bronze/silver/reference tree, relative to where dbt runs.
+  data_dir: data
+  # Two arrivals of different vehicles this close at one station, route,
+  # direction and branch are one train reported twice (ADR 0003).
+  coupled_s: 10
+  # Routes gold expects (accepted_values tests). Tests pass their own.
+  routes: [Red, Orange, Blue, Green-B, Green-C, Green-D, Green-E, Mattapan]
+
+models:
+  t_minus:
+    staging:
+      +materialized: view
+    intermediate:
+      +materialized: view
+    marts:
+      +materialized: external
+      +format: parquet
+
+data_tests:
+  t_minus:
+    hand_checked:
+      # Need the real data: the pytest fixture run excludes this tag.
+      +tags: [hand_checked]

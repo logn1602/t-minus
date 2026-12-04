@@ -1,0 +1,31 @@
+version: 2
+
+sources:
+  - name: silver
+    description: Silver stop events and their quality files (ADR 0001).
+    # dbt-duckdb formats external_location with str.format, so no braces here.
+    # JSON is read as text and picked apart in staging: type detection would
+    # turn '+00:00' timestamps into naive ones.
+    tables:
+      - name: stop_events
+        meta:
+          external_location: "read_parquet('{{ var('data_dir') }}/silver/stop_events/*/*.parquet', hive_partitioning = false)"
+      - name: stop_events_quality
+        meta:
+          external_location: "read_text('{{ var('data_dir') }}/silver/stop_events_quality/*.json')"
+
+  - name: reference
+    description: GTFS static snapshots and the tables built from them (ADR 0002).
+    tables:
+      - name: snapshots
+        meta:
+          external_location: "read_text('{{ var('data_dir') }}/reference/gtfs/*/snapshot.json')"
+      - name: stops
+        meta:
+          external_location: "read_parquet('{{ var('data_dir') }}/reference/stops/*/*.parquet', hive_partitioning = true)"
+      - name: route_stop_order
+        meta:
+          external_location: "read_parquet('{{ var('data_dir') }}/reference/route_stop_order/*/*.parquet', hive_partitioning = true)"
+      - name: service_days
+        meta:
+          external_location: "read_parquet('{{ var('data_dir') }}/reference/service_days/*/*.parquet', hive_partitioning = true)"

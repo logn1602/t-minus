@@ -1,0 +1,203 @@
+version: 2
+
+models:
+  - name: service_days
+    description: One row per silver service date, with its snapshot and baseline status.
+    columns:
+      - name: service_date
+        data_tests: [unique, not_null]
+      - name: snapshot_id
+        description: ADR 0002. A complete day with no snapshot fails here, so gold stops rather than guess.
+        data_tests:
+          - not_null:
+              config:
+                where: "complete"
+      - name: baseline_status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [included, partial, no_snapshot, no_calendar, holiday]
+
+  - name: station_arrivals
+    description: Silver arrivals on complete days at their parent station (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+    columns:
+      - name: service_date
+        data_tests: [not_null]
+      - name: snapshot_id
+        data_tests: [not_null]
+      - name: vehicle_id
+        data_tests: [not_null]
+      - name: route_id
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: "{{ var('routes') }}"
+      - name: direction_id
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
+      - name: parent_station
+        description: Null only for a stop_id missing from the snapshot (counted in gold_quality).
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
+      - name: branch_unresolved
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [trunk_only, conflict, off_pattern]
+      - name: arrival_time
+        data_tests: [not_null]
+      - name: arrival_estimate
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [event_time, prev_time]
+      - name: window_s
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: 86400
+
+  - name: headways
+    description: Time between consecutive kept arrivals per station, route, direction and branch (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+    columns:
+      - name: snapshot_id
+        data_tests: [not_null]
+      - name: branch
+        data_tests: [not_null]
+      - name: parent_station
+        data_tests: [not_null]
+      - name: prev_arrival_time
+        data_tests: [not_null]
+      - name: headway_s
+        data_tests: [not_null, positive]
+      - name: hour_of_week
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: 167
+      - name: spans_excluded
+        data_tests: [not_null]
+      - name: in_baseline
+        data_tests: [not_null]
+
+  - name: coupled_pairs
+    description: Every arrival the coupled rule drops, with the arrival kept and the persistence check (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, visit_index]
+    columns:
+      - name: gap_s
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: "{{ var('coupled_s') }}"
+      - name: persistence
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [same_trip, next_station, previous_station, apart, no_other_arrival]
+      - name: persistent
+        data_tests: [not_null]
+
+  - name: segment_travel_times
+    description: Arrival to arrival between consecutive pattern stations on one vehicle's trip (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, from_stop_id, from_visit_index]
+    columns:
+      - name: snapshot_id
+        data_tests: [not_null]
+      - name: from_station
+        data_tests: [not_null]
+      - name: to_station
+        data_tests: [not_null]
+      - name: travel_s
+        data_tests: [not_null, positive]
+      - name: hour_of_week
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: 167
+      - name: coupled_duplicate
+        data_tests: [not_null]
+      - name: from_trip_start
+        data_tests: [not_null]
+      - name: in_baseline
+        data_tests: [not_null]
+
+  - name: baseline_station_headways
+    description: Headways per station, route, direction, branch and hour of week, from in_baseline headways (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [route_id, direction_id, branch, parent_station, hour_of_week]
+    columns:
+      - name: n
+        data_tests: [not_null, positive]
+      - name: n_days
+        data_tests: [not_null, positive]
+      - name: p50
+        data_tests: [not_null, positive]
+      - name: hour_of_week
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: 167
+
+  - name: baseline_segment_travel_times
+    description: Segment travel times per route, direction, station pair and hour of week, from in_baseline segments (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [route_id, direction_id, from_station, to_station, hour_of_week]
+    columns:
+      - name: n
+        data_tests: [not_null, positive]
+      - name: n_days
+        data_tests: [not_null, positive]
+      - name: p50
+        data_tests: [not_null, positive]
+      - name: hour_of_week
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: 167
+
+  - name: gold_quality
+    description: Per service date, what gold kept and left out, by cause (ADR 0003).
+    columns:
+      - name: service_date
+        data_tests: [unique, not_null]
+

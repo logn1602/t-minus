@@ -1,0 +1,50 @@
+version: 2
+
+models:
+  - name: stg_stop_events
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, stop_id, event_type, visit_index]
+    columns:
+      - name: event_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [arrival, departure]
+
+  - name: stg_silver_days
+    columns:
+      - name: service_date
+        data_tests: [unique, not_null]
+      - name: complete
+        data_tests: [not_null]
+
+  - name: stg_snapshots
+    columns:
+      - name: snapshot_id
+        data_tests: [unique, not_null]
+      - name: fetched_at
+        data_tests: [not_null]
+      - name: feed_start_date
+        data_tests: [not_null]
+      - name: feed_end_date
+        data_tests: [not_null]
+
+  - name: stg_stops
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [snapshot_id, stop_id]
+
+  - name: stg_route_stop_order
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [snapshot_id, route_pattern_id]
+
+  - name: stg_service_days
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [snapshot_id, service_date, route_id, service_id]
