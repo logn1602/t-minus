@@ -35,3 +35,9 @@ models:
     marts:
       +materialized: external
       +format: parquet
+
+data_tests:
+  t_minus:
+    hand_checked:
+      # Need the real data: the pytest fixture run excludes this tag.
+      +tags: [hand_checked]
