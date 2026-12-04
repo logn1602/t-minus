@@ -121,3 +121,30 @@ models:
                 values: [same_trip, next_station, previous_station, apart, no_other_arrival]
       - name: persistent
         data_tests: [not_null]
+
+  - name: segment_travel_times
+    description: Arrival to arrival between consecutive pattern stations on one vehicle's trip (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, from_stop_id, from_visit_index]
+    columns:
+      - name: snapshot_id
+        data_tests: [not_null]
+      - name: from_station
+        data_tests: [not_null]
+      - name: to_station
+        data_tests: [not_null]
+      - name: travel_s
+        data_tests: [not_null, positive]
+      - name: hour_of_week
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: 167
+      - name: coupled_duplicate
+        data_tests: [not_null]
+      - name: from_trip_start
+        data_tests: [not_null]

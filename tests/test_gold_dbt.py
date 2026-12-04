@@ -198,3 +198,42 @@ def test_every_dropped_coupled_pair_is_checked_for_persistence(built):
         ("place-h", "v13", "v14", 3, "same_trip", None, None, "place-g", 0, True),
         ("place-h", "v8", "v9", 4, "previous_station", None, None, "place-g", 5, True),
     ]
+
+
+# segment_travel_times
+
+def test_segments_join_consecutive_pattern_stations_on_one_trip(built):
+    got = {(r["vehicle_id"], r["from_station"], r["to_station"]): r["travel_s"]
+           for r in rows(built, "segment_travel_times") if r["service_date"] == D30}
+    assert got == {
+        ("v1", "place-a", "place-b"): 120, ("v1", "place-b", "place-c"): 180,  # from b0, not the b1 repeat
+        ("v3", "place-a", "place-b"): 120, ("v3", "place-b", "place-d"): 180,
+        ("v5", "place-a", "place-b"): 120,                                       # trunk only still counts
+        ("v2", "place-a", "place-b"): 120, ("v2", "place-b", "place-c"): 180,
+        ("v4", "place-a", "place-b"): 120, ("v4", "place-b", "place-d"): 180,
+        # v6 skips Beta and v12 goes Gamma to Delta: not adjacent on any pattern
+        ("v8", "place-g", "place-h"): 300, ("v9", "place-g", "place-h"): 299,
+        ("v10", "place-g", "place-h"): 300, ("v11", "place-g", "place-h"): 394,
+        ("v13", "place-g", "place-h"): 300, ("v14", "place-g", "place-h"): 303,
+        ("v15", "place-g", "place-h"): 300,
+    }
+
+
+def test_a_segment_through_an_inferred_arrival_says_so(built):
+    [seg] = [r for r in rows(built, "segment_travel_times")
+             if r["service_date"] == D30 and r["vehicle_id"] == "v2" and r["from_station"] == "place-b"]
+    assert (seg["from_arrival_estimate"], seg["to_arrival_estimate"]) == ("prev_time", "event_time")
+    assert (seg["inferred_any"], seg["max_window_s"], seg["hour_of_week"]) == (True, 40, 8)
+
+
+def test_segments_from_a_dropped_coupled_arrival_are_duplicates(built):
+    dup = sorted(r["vehicle_id"] for r in rows(built, "segment_travel_times") if r["coupled_duplicate"])
+    assert dup == ["v11", "v14", "v9"]
+
+
+def test_segments_from_the_first_arrival_of_a_trip_are_marked(built):
+    starts = {(r["vehicle_id"], r["from_station"]): r["from_trip_start"]
+              for r in rows(built, "segment_travel_times") if r["service_date"] == D30}
+    assert starts[("v1", "place-a")] and starts[("v8", "place-g")]
+    assert not starts[("v1", "place-b")] and not starts[("v3", "place-b")]
+

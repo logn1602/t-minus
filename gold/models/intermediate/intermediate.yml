@@ -44,3 +44,8 @@ models:
       - name: coupled
         data_tests: [not_null]
 
+  - name: int_pattern_adjacency
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [snapshot_id, route_id, direction_id, from_station, to_station]
