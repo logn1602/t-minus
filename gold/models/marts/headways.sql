@@ -10,6 +10,9 @@
 -- so the headway is too long; it stays here but the baseline leaves it out.
 -- The station is on this group's branch by construction. A Red train seen
 -- only north of JFK flags the spanning headway in both branch groups.
+--
+-- in_baseline (decision 7): the day is in the baseline, the route has no
+-- modified service that day, and the headway does not span an excluded train.
 with kept as (
     select * from {{ ref('int_headway_arrivals') }}
     where not coupled
@@ -81,8 +84,13 @@ select
     s.spanned_vehicle_ids is not null as spans_excluded,
     coalesce(s.spanned_vehicle_ids, []::varchar[]) as spanned_vehicle_ids,
     h.inferred or h.prev_inferred as inferred_any,
-    greatest(h.window_s, h.prev_window_s) as max_window_s
+    greatest(h.window_s, h.prev_window_s) as max_window_s,
+    d.in_baseline
+        and not list_contains(d.modified_routes, h.route_id)
+        and s.spanned_vehicle_ids is null as in_baseline
 from measured as h
+join {{ ref('service_days') }} as d
+    on d.service_date = h.service_date
 left join spans as s
     on s.service_date = h.service_date
     and s.vehicle_id = h.vehicle_id

@@ -125,6 +125,7 @@ def test_each_trip_gets_the_one_pattern_that_fits_its_stations(built):
         "x1": ("Green-X-1-0", None), "x2": ("Green-X-1-0", None),
         "x3": ("Green-X-1-0", None), "x4": ("Green-X-1-0", None),
         "x5": ("Green-X-1-0", None), "x6": ("Green-X-1-0", None), "x7": ("Green-X-1-0", None),
+        "x8": ("Green-X-1-0", None), "x9": ("Green-X-1-0", None),
     }
     off = [(r["vehicle_id"], r["stop_id"]) for r in arrivals if not r["on_branch"]]
     assert sorted(off) == [("v12", "c0"), ("v12", "d0"), ("v5", "a1"), ("v5", "b0"), ("v7", "g0")]
@@ -152,10 +153,12 @@ def test_headways_per_station_and_branch_measured_from_the_previous_kept_arrival
         ("place-g", "Green-X-1-0", "v10"): ("v8", 600),
         ("place-g", "Green-X-1-0", "v13"): ("v10", 600),
         ("place-g", "Green-X-1-0", "v15"): ("v13", 600),
+        ("place-g", "Green-X-1-0", "v17"): ("v15", 600),
         ("place-h", "Green-X-1-0", "v10"): ("v8", 600),
         ("place-h", "Green-X-1-0", "v11"): ("v10", 100),
         ("place-h", "Green-X-1-0", "v13"): ("v11", 500),
         ("place-h", "Green-X-1-0", "v15"): ("v13", 600),
+        ("place-h", "Green-X-1-0", "v17"): ("v15", 600),
     }
 
 
@@ -175,12 +178,12 @@ def test_headways_spanning_an_unresolved_train_are_flagged(built):
         ("place-b", "Red-3-0", "v4"): ["v5"],
         ("place-d", "Red-3-0", "v6"): ["v12"],   # conflict trip, between v4 and v6 at Delta
     }
-    assert not any(r["spans_excluded"] for d in (D24, D01) for r in headway_rows(built, d).values())
+    assert not any(r["spans_excluded"] for d in (D24, D26, D01) for r in headway_rows(built, d).values())
 
 
 def test_hour_of_week_is_the_boston_clock_hour_from_monday(built):
     assert {r["service_date"]: r["hour_of_week"] for r in rows(built, "headways")} == {
-        D24: 32, D30: 8, D01: 32,   # 08:00 Tuesday, Monday, Tuesday
+        D24: 32, D26: 80, D30: 8, D01: 32,   # 08:00 Tuesday, Thursday, Monday, Tuesday
     }
 
 
@@ -237,3 +240,62 @@ def test_segments_from_the_first_arrival_of_a_trip_are_marked(built):
     assert starts[("v1", "place-a")] and starts[("v8", "place-g")]
     assert not starts[("v1", "place-b")] and not starts[("v3", "place-b")]
 
+
+
+# baselines and gold_quality
+
+def test_station_headway_baseline_leaves_out_holidays_modified_routes_and_spans(built):
+    cells = {(r["route_id"], r["branch"], r["parent_station"], r["hour_of_week"]): r
+             for r in rows(built, "baseline_station_headways")}
+    assert {k: (r["n"], r["n_days"], r["p50"]) for k, r in cells.items()} == {
+        # 11-30, Monday 08:00: the four headways spanning v5 and the one spanning v12 are out
+        ("Red", "Red-1-0", "place-c", 8): (1, 1, 600),
+        ("Red", "Red-3-0", "place-a", 8): (1, 1, 600),
+        ("Red", "Red-3-0", "place-d", 8): (1, 1, 600),
+        ("Green-X", "Green-X-1-0", "place-g", 8): (4, 1, 600),
+        ("Green-X", "Green-X-1-0", "place-h", 8): (5, 1, 600),
+        # Tuesdays 11-24 (snapshot A) and 12-01; Green-X has modified service on 12-01
+        ("Red", "Red-1-0", "place-a", 32): (2, 2, 570),
+        ("Red", "Red-1-0", "place-b", 32): (2, 2, 565),
+        ("Red", "Red-1-0", "place-c", 32): (2, 2, 570),
+        # nothing from Thanksgiving (hour 80) or the partial 12-02
+    }
+    h = cells[("Green-X", "Green-X-1-0", "place-h", 8)]
+    assert (h["p10"], h["p25"], h["p75"], h["p90"], h["mean"]) == (260, 500, 600, 600, 480)
+    assert (h["first_date"], h["last_date"], h["n_inferred"]) == (D30, D30, 0)
+    a = cells[("Red", "Red-1-0", "place-a", 32)]
+    assert (a["first_date"], a["last_date"], a["parent_station_name"]) == (D24, D01, "Alpha")
+
+
+def test_segment_baseline_leaves_out_trip_starts_and_coupled_duplicates(built):
+    cells = {(r["route_id"], r["from_station"], r["to_station"], r["hour_of_week"]): r
+             for r in rows(built, "baseline_segment_travel_times")}
+    assert {k: (r["n"], r["n_days"], r["p50"], r["mean"]) for k, r in cells.items()} == {
+        ("Red", "place-b", "place-c", 8): (2, 1, 180, 180),
+        ("Red", "place-b", "place-d", 8): (2, 1, 180, 180),
+        ("Red", "place-b", "place-c", 32): (4, 2, 180, 182.5),
+    }
+    c = cells[("Red", "place-b", "place-c", 8)]
+    assert (c["from_station_name"], c["to_station_name"], c["n_inferred"]) == ("Beta", "Gamma", 1)
+
+
+def test_gold_quality_counts_every_cause(built):
+    q = {r["service_date"]: r for r in rows(built, "gold_quality")}
+    assert list(q) == [D24, D26, D30, D01, D02]
+    main = {k: v for k, v in q[D30].items()
+            if k not in ("service_date", "complete", "snapshot_id", "baseline_status", "modified_routes")}
+    assert main == {
+        "arrivals": 37, "arrivals_inferred": 1, "arrivals_no_station": 0,
+        "arrivals_repeat": 1, "arrivals_trunk_only": 2, "arrivals_conflict": 2,
+        "arrivals_off_pattern": 1, "arrivals_off_branch": 0,
+        "headway_arrivals": 31, "headway_groups": 8,
+        "coupled_dropped": 6, "coupled_not_persistent": 2,
+        "headways": 17, "headways_spans_excluded": 5, "headways_in_baseline": 12,
+        "pairs_same_trip": 18, "pairs_not_adjacent": 2, "pairs_trip_changed_adjacent": 1,
+        "segments": 16, "segments_coupled_duplicate": 3, "segments_from_trip_start": 12,
+        "segments_in_baseline": 4,
+    }
+    assert [(q[d]["headways"], q[d]["headways_in_baseline"]) for d in (D24, D26, D01, D02)] == [
+        (3, 3), (3, 0), (5, 3), (0, 0),   # holiday: none; 12-01: Red only
+    ]
+    assert (q[D02]["arrivals"], q[D02]["baseline_status"]) == (0, "partial")

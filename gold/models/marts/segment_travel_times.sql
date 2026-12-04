@@ -16,6 +16,9 @@
 -- includes any layover there (Alewife to Davis has a median of 489 s against
 -- about 130 s for a running segment). Arrivals cannot tell layover from
 -- dwell, so the baseline leaves these out.
+--
+-- in_baseline (decision 7): the day is in the baseline, the route has no
+-- modified service that day, and the segment is neither of the above.
 with steps as (
     select * from {{ ref('int_vehicle_steps') }}
     where next_same_trip
@@ -51,8 +54,14 @@ select
     c.vehicle_id is not null as coupled_duplicate,
     not s.prev_same_trip as from_trip_start,
     s.inferred or s.next_inferred as inferred_any,
-    greatest(s.window_s, s.next_window_s) as max_window_s
+    greatest(s.window_s, s.next_window_s) as max_window_s,
+    d.in_baseline
+        and not list_contains(d.modified_routes, s.route_id)
+        and c.vehicle_id is null
+        and s.prev_same_trip as in_baseline
 from steps as s
+join {{ ref('service_days') }} as d
+    on d.service_date = s.service_date
 join {{ ref('int_pattern_adjacency') }} as a
     on a.snapshot_id = s.snapshot_id
     and a.route_id = s.route_id

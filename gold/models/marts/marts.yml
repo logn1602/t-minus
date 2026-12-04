@@ -98,6 +98,8 @@ models:
                 max_value: 167
       - name: spans_excluded
         data_tests: [not_null]
+      - name: in_baseline
+        data_tests: [not_null]
 
   - name: coupled_pairs
     description: Every arrival the coupled rule drops, with the arrival kept and the persistence check (ADR 0003).
@@ -148,3 +150,54 @@ models:
         data_tests: [not_null]
       - name: from_trip_start
         data_tests: [not_null]
+      - name: in_baseline
+        data_tests: [not_null]
+
+  - name: baseline_station_headways
+    description: Headways per station, route, direction, branch and hour of week, from in_baseline headways (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [route_id, direction_id, branch, parent_station, hour_of_week]
+    columns:
+      - name: n
+        data_tests: [not_null, positive]
+      - name: n_days
+        data_tests: [not_null, positive]
+      - name: p50
+        data_tests: [not_null, positive]
+      - name: hour_of_week
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: 167
+
+  - name: baseline_segment_travel_times
+    description: Segment travel times per route, direction, station pair and hour of week, from in_baseline segments (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [route_id, direction_id, from_station, to_station, hour_of_week]
+    columns:
+      - name: n
+        data_tests: [not_null, positive]
+      - name: n_days
+        data_tests: [not_null, positive]
+      - name: p50
+        data_tests: [not_null, positive]
+      - name: hour_of_week
+        data_tests:
+          - not_null
+          - between:
+              arguments:
+                min_value: 0
+                max_value: 167
+
+  - name: gold_quality
+    description: Per service date, what gold kept and left out, by cause (ADR 0003).
+    columns:
+      - name: service_date
+        data_tests: [unique, not_null]
+
