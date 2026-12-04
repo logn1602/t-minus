@@ -1,9 +1,11 @@
 """GTFS static snapshots: fetch and keep them, and pick one for a service date.
 
-    python -m processing.gtfs_snapshots fetch [--url URL] [--root DIR]
+    python -m processing.gtfs_snapshots fetch [--url URL] [--root DIR] [--build]
 
 Standard library only, and nothing else from this repo is imported, so this
 runs on the collector VM (Python 3.10+) where pyarrow is not installed.
+--build also builds the reference tables for a new snapshot: that imports
+processing.gtfs_tables, which needs pyarrow, so it is for the Mac.
 
 A snapshot is a directory <root>/<fetch date UTC>_<feed_version slug>/ with
 the zip exactly as downloaded and snapshot.json (url, fetch time, HTTP
@@ -108,7 +110,7 @@ def read_feed_info(zip_path: Path) -> dict[str, str]:
     return row
 
 
-def _load(path: Path) -> Snapshot:
+def load_snapshot(path: Path) -> Snapshot:
     meta = json.loads((path / META_NAME).read_text(encoding="utf-8"))
     info = meta["feed_info"]
     return Snapshot(
@@ -127,7 +129,7 @@ def list_snapshots(root: Path = DEFAULT_ROOT) -> list[Snapshot]:
     root = Path(root)
     if not root.is_dir():
         return []
-    return [_load(p) for p in sorted(root.iterdir())
+    return [load_snapshot(p) for p in sorted(root.iterdir())
             if p.is_dir() and not p.name.startswith(".") and (p / META_NAME).is_file()]
 
 
@@ -216,7 +218,7 @@ def _fetch_locked(root: Path, url: str, opener, now: datetime | None) -> FetchRe
         (tmp / META_NAME).write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n",
                                      encoding="utf-8")
         os.rename(tmp, final)
-        snap = _load(final)
+        snap = load_snapshot(final)
         return FetchResult("new", snap,
                            f"new snapshot {sid}: {size / 1e6:.1f} MB, "
                            f"feed {snap.feed_start_date} to {snap.feed_end_date}")
@@ -233,6 +235,10 @@ def main(argv: list[str] | None = None) -> int:
     f = sub.add_parser("fetch", help="fetch the feed and keep it if it changed")
     f.add_argument("--url", default=FEED_URL, help="feed zip (an archive_url works too)")
     f.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="snapshot root")
+    f.add_argument("--build", action="store_true",
+                   help="also build the reference tables for a new snapshot (needs pyarrow)")
+    f.add_argument("--out", type=Path, default=Path("data/reference"),
+                   help="where --build writes the tables")
     args = parser.parse_args(argv)
 
     try:
@@ -241,6 +247,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"gtfs fetch failed: {e}", file=sys.stderr)
         return 1
     print(result.message)
+    if args.build and result.status == "new":
+        from processing import gtfs_tables     # pyarrow, so only when asked
+        print(gtfs_tables.summary(gtfs_tables.build_tables(result.snapshot.path, args.out)))
     return 0
 
 
