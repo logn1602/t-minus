@@ -2,6 +2,62 @@
 
 Running log of what was tried, what broke, and why. Newest first.
 
+## 2026-12-03: GTFS reference tables, and how silver maps onto them
+
+First GTFS static snapshot, the two reference tables built from it, and their coverage of silver. Which snapshot a service date uses is in `docs/decisions/0002-gtfs-snapshot-per-service-date.md`.
+
+**Snapshot.** `python -m processing.gtfs_snapshots fetch`, run at 20:00 Boston on 12-03.
+- It is named `2026-12-04_winter-2027-2026-12-03t14-41-27-00-00-version-d`. The fetch date in the name is UTC.
+- feed_version "Winter 2027, 2026-12-03T14:41:27+00:00, version D", feed dates 2026-11-26 to 2027-04-03.
+- 41.9 MB, Last-Modified Thu, 03 Dec 2026 21:01:12 GMT, sha256 `9a71635b9d76...`.
+- The fetch took 11.2 s with a 34 MB peak, fine for the VM. A second fetch got a 304 and kept nothing.
+- MBTA's archive index already lists this version with the same dates. The version before it (published 12-01) is listed as 11-24 to 11-25. So feeds start about a week before they are published, and the archive gives each one the days up to the next start.
+
+**Tables.** `python -m processing.gtfs_tables --all` takes 1.9 s with a 73 MB peak, and a second build gives byte-identical files.
+- **stops.** 10,353 rows:
+  - 7,777 stops and platforms (location_type 0)
+  - 275 stations
+  - 344 entrances
+  - 1,957 nodes inside stations
+- **Track ids.** All 10 track ids silver has seen are ordinary stops with a parent: `Alewife-01/02`, `Braintree-01/02`, `Forest Hills-01/02`, `Oak Grove-01/02`, `Union Square-01/02`, with platform_name `Track 1` or `Track 2`. So is `Government Center-Brattle` (platform_name `Loop Platform`).
+- **route_stop_order.** 18 patterns, all typicality 1 and also canonical:
+  - Red has 4: Ashmont and Braintree in each direction.
+  - Every other route has one per direction.
+  - 17 typicality 3 patterns were left out: short turns, and Green runs to or from Medford/Tufts outside the typical pattern.
+  - Every pattern starts and ends at the stations its name gives, and none passes a station twice.
+  - The quality file shows no missing representative trips and no stops without a parent.
+
+**Coverage.** `python -m scripts.gtfs_coverage`. Every service date picks this snapshot.
+
+| service date | stop_ids mapped | rows mapped | rows on a pattern |
+|---|---|---|---|
+| 11-27 | 269/269 | 13,825/13,825 | 13,825 (100%) |
+| 11-28 | 269/269 | 69,491/69,491 | 69,457 (99.95%) |
+| 11-29 | 269/269 | 62,756/62,756 | 62,740 (99.97%) |
+| 11-30 | 269/269 | 86,353/86,353 | 86,297 (99.94%) |
+| 12-01 | 269/269 | 86,581/86,581 | 86,570 (99.99%) |
+| 12-02 | 270/270 | 87,082/87,082 | 87,070 (99.99%) |
+| 12-03 | 269/269 | 36,209/36,209 | 36,175 (99.91%) |
+| all | 270/270 | 442,297/442,297 | 442,134 (99.96%) |
+
+Every silver stop_id and every row maps to a parent station, so there is nothing to list as unmapped. The tests cover that path with a made-up stop_id.
+
+"On a pattern" means the row's parent station is on a selected pattern of the same route and direction. The 163 rows that are not fall into 31 groups:
+- **Green-C, 124 rows:** Haymarket to Medford/Tufts, both directions. These are C trips running past Government Center, 1 to 3 a day.
+  - Some are the early runs that MBTA lists as atypical patterns, at 05:38 to 06:18 on 11-28, 11-30 and 12-03.
+  - Others ran in the middle of the day, for example from 13:47 to 20:17 on 11-29.
+- **Green-B, 22 rows:** the same stretch, Haymarket to Lechmere.
+- **Green-D, 16 rows:**
+  - 15 at the Medford branch stations beyond Lechmere.
+  - 1 arrival at Longwood Medical Area, an E branch station (G-10074, 12-02, 06:53).
+- **Green-E, 1 row:** at `Union Square-02`.
+
+**What this means for gold.** Joining on parent station works for every silver row. The typical patterns give a stop order for 99.96% of rows. The rest are Green trips on atypical routings, which would need the typicality 3 patterns; those are not kept yet. Whether gold keeps them or drops those rows is open.
+
+**Open.**
+- Set up the daily cron fetch on the VM.
+- Gold has to record the snapshot id it used for each service date.
+
 ## 2026-12-03: silver stop events, first full run
 
 `python -m processing.build_silver --all` over everything in bronze: 7 service days, from
