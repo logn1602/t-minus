@@ -2,6 +2,136 @@
 
 Running log of what was tried, what broke, and why. Newest first.
 
+## 2026-12-03: ADDED trips, trip id changes and trip-start segments
+
+A read-only check, with no code changes. The question is whether gold should link segments across a trip_id change and decide trip starts by pattern.
+
+**Method.**
+- The gold numbers come from the 11-28 to 12-02 build on main.
+- For chain breaks, a scratch script replayed silver in memory: a subclass of `VehicleTracker` that logs each `trip_change` break and keeps the new visit to read its arrival status at the end of the day.
+- Its events and chain-break counts equal the stored quality files on all 7 days.
+- Nothing under `data/` was written.
+
+**ADDED trips.** Trips MBTA adds in real time (`ADDED-*`) carry 15,245 of the 197,781 arrivals (7.7%).
+- **Green:** most ADDED trip_ids cover one station. The median is 1 arrival per trip_id; 1,436 of the 2,032 Green ADDED trip_ids have a single arrival.
+- **Red, Orange and Blue:** ADDED trips are whole trips (median 16, 18 and 12 arrivals). Red has the most: 5,997 arrivals, 18% of Red.
+
+Silver handles a trip change in one of two ways (ADR 0001):
+- **At a stop (rule 3).** The visit goes on, the arrival keeps the old trip_id and the departure carries the new one. Nothing is lost. This happens 2,653 to 4,443 times a day (`in_place.trip_changed`).
+- **Between two stops (rule 7).** This is a chain break: no departure from the old stop, and no arrival at the new one if the vehicle is already STOPPED_AT when first seen there.
+
+### 1. The 2,358 adjacent pairs dropped for a trip change
+
+2,103 of them (89%) involve an ADDED trip: 1,155 from an ADDED trip, 748 to one, 200 both. 255 are scheduled to scheduled.
+
+For each pair, I looked for a silver departure from the from-station (any stop_id of that parent station) between the two arrivals.
+
+| silver departure between the arrivals | pairs | ADDED |
+|---|---|---|
+| carries the to-arrival's trip_id | 1,216 | 1,074 |
+| carries the from-arrival's trip_id | 798 | 703 |
+| carries a third trip_id | 37 | 29 |
+| none: a trip_change chain break between the stops | 229 | 222 |
+| none: other (the vehicle dropped out of the feed and came back) | 78 | 75 |
+
+So the departure carries the to-arrival's trip_id in only half the pairs (1,216). The 798 where it carries the from-arrival's trip are just as continuous. Silver only emits a departure when no chain break happened, so the vehicle's first report heading for the next stop still had the old trip, and the trip changed at the to-station before the STOPPED_AT report.
+
+A departure exists in 2,051 pairs (87%). 815 of all pairs start at a pattern's first station: 617 at Government Center on Green-B and C, 85 at Riverside (p50 718 s), 47 at Mattapan and 19 at Braintree.
+
+Travel time against the median of the same segment's mid-trip runs, for pairs not at a pattern origin:
+
+| pairs | n | excess p50, s | excess p90, s | over +60 s | over +300 s |
+|---|---|---|---|---|---|
+| departure with the to-arrival's trip | 433 | +2 | +60 | 43 | 2 |
+| departure with the from-arrival's trip | 781 | 0 | +47 | 60 | 7 |
+| departure with a third trip | 34 | -4 | +5 | 1 | 1 |
+| no departure, chain break | 224 | +1 | +45 | 18 | 1 |
+| mid-trip segments, for reference | 167,549 | 0 | +32 | 8,354 (5.0%) | 478 (0.29%) |
+
+Linked pairs look like running segments with a somewhat heavier tail: 8 to 10% are more than 60 s over the median, against 5%. An in-place trip change often comes with a hold. The worst case is G-10010 on 12-01: it arrives at Museum of Fine Arts on trip 77745479 and reaches Northeastern on an ADDED trip 25,350 s later, parked in between.
+
+### 2. Segments kept out of the baseline by from_trip_start
+
+12,721 segments start a trip:
+- 6,102 at the first station of a selected pattern (301 of them ADDED).
+- 6,619 elsewhere (846 ADDED, 35 also coupled duplicates). Only 3 segments at a pattern origin are not trip starts (Government Center to Park Street, Green-C).
+
+The 6,619 against the mid-trip median of the same segment (4,880 have one):
+
+| trip starts not at a pattern origin | n (with a mid-trip median) | excess p50, s | excess p90, s | share over +60 s | over +300 s |
+|---|---|---|---|---|---|
+| scheduled | 5,752 (4,102) | 0 | +38.5 | 7.1% | 15 |
+| ADDED | 832 (778) | +2 | +66 | 11.3% | 6 |
+| mid-trip segments, for reference | 167,549 | 0 | +32 | 5.0% | 478 |
+
+- **Segments with no mid-trip runs.** 1,704 have no mid-trip runs to compare with. These are three segments that are always the first segment of a trip: Ball Square to Magoun Square (Green-E westbound, 586), Englewood Avenue to Dean Road (Green-C eastbound, 568) and South Street to Chestnut Hill Avenue (Green-B eastbound, 550).
+  - Their terminals turn around in place: every arrival at Medford/Tufts is direction 1 and every departure direction 0, and the same holds at Cleveland Circle and Boston College.
+  - So each new trip's first arrival is one station out, after the layover. These segments carry no layover, but today they have no baseline at all.
+- **Holding points.** Most trip starts away from an origin look like ordinary runs. Where trips start at a holding point they don't:
+
+| holding point | starts | over +120 s | excess p90 |
+|---|---|---|---|
+| Park Street, Green-B westbound | 318 | 39 | +146 s |
+| Park Street, Green-C westbound | 333 | 39 | +134 s |
+| Kenmore, Green-B eastbound | 99 | 21 | +185 s |
+| Lechmere, Green-D | 465 | 20 | +39 s |
+
+### 3. Chain breaks from trip changes on ADDED trips
+
+Complete days:
+
+| day | trip_change breaks | involving ADDED | ADDED, same route and direction | no arrival after an ADDED break | of those, same route and direction | no arrival after a scheduled-only break |
+|---|---|---|---|---|---|---|
+| Sat 11-28 | 943 | 371 | 85 | 47 | 2 | 175 |
+| Sun 11-29 | 880 | 317 | 47 | 48 | 5 | 164 |
+| Mon 11-30 | 1,330 | 493 | 93 | 115 | 22 | 287 |
+| Tue 12-01 | 1,349 | 589 | 88 | 133 | 12 | 257 |
+| Wed 12-02 | 1,403 | 564 | 96 | 157 | 37 | 287 |
+| total | 5,905 | 2,334 | 409 | 500 | 78 | 1,170 |
+
+Over all 7 days, 2,642 trip_change breaks involve an ADDED trip.
+- **Most are turnarounds.** 1,925 of the 2,334 on complete days change route or direction too: a turnaround where one side is ADDED. Scheduled trips lose arrivals the same way at terminals (234 a day).
+- **Cost.** ADDED trip changes cost about 100 arrivals a day out of about 39,600 (0.25%). Most of these are the first arrival of a trip after a turnaround. Mid-line trip changes on ADDED trips cost about 16 a day (0.04%), 46 of the 78 on Green-D.
+- **Departures.** Every one of these breaks also loses the departure from the old stop (about 467 a day), which gold does not use.
+
+ADDED trips mostly change trip_id while the vehicle is at a stop, which silver handles without a break.
+
+### Both changes together
+
+A replay of the segment baseline with both changes, linking by any departure and excluding only segments from a pattern origin:
+
+| | samples | cells | segments |
+|---|---|---|---|
+| now | 167,549 | 26,226 | 264 |
+| pattern-based start rule | 174,130 | 26,728 | 266 |
+| pattern rule and departure link | 175,355 | 26,770 | 266 |
+
+The pattern rule gives Ball Square to Magoun Square, Englewood Avenue to Dean Road and South Street to Chestnut Hill Avenue their first baseline. It drops Government Center to Park Street on Green-C (3 samples).
+
+Of the 26,223 cells in both baselines, 447 move their p50 by more than 10 s, nearly all thin ones:
+- In the 20,453 cells that had n >= 5, 38 go up and 45 down by more than 10 s, and only 7 move by more than 30 s.
+- 5 of those 7 go up: starts at Kenmore (Green-B and C eastbound to Hynes), Lechmere (Green-E) and Fields Corner.
+- In thin cells (n < 5) moves of more than 30 s are mostly down (72 down, 28 up), toward the medians around them.
+
+### Recommendation
+
+**Pattern-based from_trip_start: do it.** Exclude segments whose from station is the first station of a selected pattern instead of the first arrival of a trip.
+- It adds 6,581 baseline samples (3.9%) and three segments that have no baseline today.
+- It loses 3 samples.
+- Away from the holding points, the samples it adds look like running segments.
+- The cost is known: trip starts at Park Street (Green-B and C westbound), Kenmore (Green-B eastbound) and Lechmere bring their holds in. That moves 5 robust cells by more than 30 s.
+- Keep `from_trip_start` as a column next to the new flag, so those starts can still be filtered.
+
+**Departure link: worth doing, but link on whether a departure exists, not on its trip_id.**
+- Requiring the departure to carry the to-arrival's trip_id recovers 1,216 of the 2,358 pairs. A departure of any trip recovers 2,051, and the 798 extra pairs are as clean as the rest.
+- It uses the departure only as evidence that silver saw continuous movement, never its time, so gold still measures arrivals only.
+- The gain is small, 1,225 baseline samples (0.7%), and comes with a heavier tail and the odd parked vehicle. So mark linked segments (`linked_by` = same_trip or departure) and do it after the start rule.
+- Pairs with no departure stay out: the 229 chain breaks look clean too, but there's no evidence of continuity.
+
+**Silver: no change for ADDED trips.** Trip changes on ADDED trips cost about 16 arrivals a day mid-line.
+
+**Not covered here.** Both changes would be gold only: `int_vehicle_steps`, `segment_travel_times` and the ADR 0003 decision 6 text, plus fixtures for an in-place trip change and a trip start one station out from a terminal.
+
 ## 2026-12-03: gold metrics, first build
 
 Gold is a dbt project (`gold/`, dbt-core 1.12, dbt-duckdb 1.11) over silver and the reference tables. The decisions are in `docs/decisions/0003-gold-arrival-times-and-metrics.md`, numbered as in the model comments.
