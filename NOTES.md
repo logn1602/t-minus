@@ -2,6 +2,131 @@
 
 Running log of what was tried, what broke, and why. Newest first.
 
+## 2026-12-03: gold metrics, first build
+
+Gold is a dbt project (`gold/`, dbt-core 1.12, dbt-duckdb 1.11) over silver and the reference tables. The decisions are in `docs/decisions/0003-gold-arrival-times-and-metrics.md`, numbered as in the model comments.
+
+**Run.** `dbt build --project-dir gold --profiles-dir gold` from the repo root.
+- 2.6 s for the whole build: 8 Parquet marts, 12 views and 120 tests (8 of them hand-checked against silver).
+- A second build gives byte-identical Parquet for all 8 marts.
+- Every service date uses snapshot `2026-12-04_winter-2027-...`.
+- 11-27 and 12-03 are partial and left out. 11-28 to 12-02 are all in the baseline: no holiday and no modified service yet.
+
+| mart | rows |
+|---|---|
+| service_days | 7 |
+| station_arrivals | 197,781 |
+| headways | 195,666 |
+| coupled_pairs | 227 |
+| segment_travel_times | 180,324 |
+| baseline_station_headways | 32,384 |
+| baseline_segment_travel_times | 26,226 |
+| gold_quality | 7 |
+
+**Cross-checks against silver, by direct query:**
+- Every silver arrival on a complete day is in station_arrivals once (197,781 of 197,781), with `arrival_time` = `event_time`, or `prev_time` when inferred.
+- headways, segments and coupled_pairs row counts equal the gold_quality sums.
+- The baselines draw on exactly the rows marked `in_baseline` (195,402 headways, 167,549 segments). None of those is spans_excluded, a coupled duplicate or a trip start.
+- Silver, ingest, the Dockerfile and compose have no diff against main.
+
+**gold_quality**, complete days:
+
+| day | arrivals | inferred | repeat | trunk only | off pattern | off branch | headways | coupled dropped | not persistent | spans excluded | segments | not adjacent | trip changed | trip start |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Sat 11-28 | 35,042 | 83 | 5 | 12 | 0 | 16 | 34,603 | 83 | 2 | 24 | 31,968 | 466 | 480 | 2,211 |
+| Sun 11-29 | 31,639 | 59 | 3 | 25 | 6 | 4 | 31,269 | 9 | 0 | 50 | 28,941 | 407 | 359 | 2,001 |
+| Mon 11-30 | 43,519 | 128 | 25 | 72 | 17 | 11 | 43,058 | 12 | 10 | 140 | 39,681 | 561 | 482 | 2,838 |
+| Tue 12-01 | 43,664 | 117 | 10 | 32 | 6 | 0 | 43,242 | 50 | 14 | 28 | 39,746 | 552 | 575 | 2,827 |
+| Wed 12-02 | 43,917 | 196 | 7 | 11 | 5 | 2 | 43,494 | 73 | 12 | 22 | 39,988 | 585 | 462 | 2,844 |
+
+The columns:
+- **Arrival causes.** "Repeat" to "off branch" are the arrivals left out of headways, each counted once.
+- **No conflict arrivals.** No trip has stations that fit no Red pattern, so there were no `conflict` arrivals.
+- **Off pattern.** 34 arrivals in total: Green trips on the atypical routings from the GTFS entry below.
+- **Off branch.** 33 arrivals, nearly all Green-C on the same stretch (Haymarket, North Station, Science Park, Gilman Square).
+- **Repeats.** 50, mostly Park Street berth moves.
+
+**Coupled trains.** 227 arrivals dropped by the 10 s rule, all on Green:
+
+| route | dropped | not persistent |
+|---|---|---|
+| Green-B | 63 | 5 |
+| Green-C | 9 | 0 |
+| Green-D | 95 | 26 |
+| Green-E | 60 | 7 |
+
+How the drops were checked:
+- **Confirmed: 189.** 19 share a trip_id, 127 are together at the dropped vehicle's next station, 43 at its previous one.
+- **Not persistent: 38.**
+  - 32 are apart: in 18 of them the kept vehicle is never at either neighbouring station; in 14 it is there but more than 10 s off.
+  - 6 have no other arrival that day: G-10193 and G-10194 at Lechmere (11-28), G-10120 and G-10121 at South Street (11-30), and 4 on Green-D on 12-02, among them G-10164 and G-10165 at Riverside 0 s apart.
+- **Examples of apart:**
+  - G-10238 and G-10239, 1 s apart at Brookline Village on 11-30, are 9,647 s apart at Fenway.
+  - G-10040 and G-10158 at Reservoir (11-30) are 79 s apart at Chestnut Hill and 100 s at Beaconsfield.
+  - G-10234 and G-10046 at Park Street (11-30) are 99 s apart at Boylston.
+
+  These look like two trains that met at a station, not one train. The rule still drops them, so each such headway is about one train too long. They are not flagged yet.
+
+What broke: the first version of the check followed the trip, not the vehicle, and only 109 of 227 passed. 208 of the 227 pairs involve `ADDED-*` trips, whose trip_id changes at nearly every station. G-10160 and G-10156 arrive together at 13 stations on 11-28 and still failed, because each trip had one station. Following the vehicle's next and previous arrival fixed it.
+
+**spans_excluded.**
+- 264 headways, all Red, because Red is the only route with two branches: Red-1-0 76, Red-3-0 76, Red-1-1 56, Red-3-1 56.
+- Their p50 is 1,142.5 s, against 675 s for the other Red headways.
+- They come from 21 trunk-only trip runs with 152 arrivals: 8 are `ADDED-*`, and 4 have one station.
+
+Example, hand-checked: R-548CF0EB on trip 77871064 reaches Park Street southbound at 12:06:26 UTC on 11-30. It falls between the Ashmont trains at 11:57:49 and 12:16:50, so that headway is 1,141 s, and between the Braintree trains at 12:02:20 and 12:13:45, 685 s.
+
+GTFS `trips.txt` lists 77871064 as Red-1-0, so it was an Ashmont train. Of the 21 trunk-only runs, 13 have a scheduled trip_id with a pattern. On the 1,118 resolved Red trips that are in the schedule, the schedule's pattern agrees with the station-based branch every time. So the schedule could resolve most of these.
+
+**Segments.**
+- 182,895 consecutive same-trip pairs. 2,571 are not adjacent on a pattern: 2,521 skip a pattern station and 50 have an end off the patterns.
+- The skips are almost all pattern stations silver never records:
+  - Symphony has no arrivals on any day, so Prudential to Northeastern breaks in both directions (1,131 pairs).
+  - Hawes Street and Summit Avenue only ever get Green-C arrivals in one direction. Eastbound, Kent Street to Saint Mary's Street (585) and Brandon Hall to Coolidge Corner (582) break on nearly every trip.
+  - Fenway is missing 120 times on Green-D westbound.
+
+  None of these segments get measured at all. Fixing it needs a rule for stations a route never stops at, or silver filling passed stops.
+- Another 2,358 adjacent pairs change trip_id between the two stations, nearly all `ADDED-*`. Their p50 is normal (about 100 to 175 s on Green), but the tail runs to hours, since a vehicle can park and start a new trip later. They are counted, not used.
+- Arrival to arrival from a trip's first station includes the layover:
+  - Alewife to Davis has a p50 of 489 s, Braintree to Quincy Adams 839.5 s and Oak Grove to Malden Center 480 s.
+  - A running segment is about 130 s.
+  - Where a trip starts mid-line, the time matches mid-trip runs (Davis to Porter: 132 against 133 s).
+- So 12,721 trip-start segments (7%) carry `from_trip_start` and stay out of the baseline. The cost is that origin segments such as Alewife to Davis have no baseline at all.
+- 89 segments start at a dropped coupled arrival and are left out too, so a coupled train counts once.
+
+| route | headways p50, s | segments | segments in baseline | segment p50, s |
+|---|---|---|---|---|
+| Blue | 368 | 19,114 | 17,344 | 108 |
+| Green-B | 612 | 23,272 | 21,947 | 123 |
+| Green-C | 592.5 | 17,212 | 15,934 | 118 |
+| Green-D | 610 | 23,873 | 22,120 | 141 |
+| Green-E | 583 | 23,969 | 22,468 | 124 |
+| Mattapan | 667 | 7,085 | 5,934 | 80 |
+| Orange | 337 | 35,122 | 33,137 | 95 |
+| Red | 677 | 30,677 | 28,665 | 139 |
+
+The segment p50 is over the baseline rows. Red's headway p50 is per branch.
+
+**Baseline coverage.** Five complete days, each a different weekday, so every cell has `n_days` 1 and covers one hour of one day.
+
+| baseline | cells | keys | hours of week | median n | n = 1 | n < 5 | n >= 10 |
+|---|---|---|---|---|---|---|---|
+| station headways | 32,384 | 325 | 110 | 6 | 924 | 7,306 | 2,688 |
+| segment travel times | 26,226 | 264 | 111 | 6 | 963 | 5,773 | 3,638 |
+
+The keys are station, route, direction and branch for headways, and route, direction and segment for segments. The 110 and 111 hours of week cover Saturday to Wednesday, about 22 service hours a day.
+
+**Other surprises.**
+- The shortest headway left is 11 s (Green-D). 138 headways on all routes are 60 s or less: Green 116, Orange 8, Mattapan 6, Blue 4, Red 4. On Green these are probably two trains at one platform; on the other lines they need a look.
+- On 11-30, 10 of the 12 coupled drops are not persistent. On 11-28 only 2 of 83 are, and 76 of those 83 involve `ADDED-*` trips. On 11-30 the drops look more like two trains meeting by chance than coupled cars.
+
+**Open.**
+- Resolve trunk-only Red trains from GTFS `trips.txt` (needs a trips reference table). That would cover 13 of the 21 runs and clear most spans_excluded headways.
+- Decide whether to flag the headway after a coupled drop that is not persistent, the same way as spans_excluded.
+- Segments across a trip_id change on `ADDED-*` trips, with a guard against layovers.
+- Segments over pattern stations that silver never records (Symphony, and Hawes Street and Summit Avenue eastbound).
+- Look at the 22 headways of 60 s or less on Orange, Mattapan, Blue and Red.
+
 ## 2026-12-03: GTFS reference tables, and how silver maps onto them
 
 First GTFS static snapshot, the two reference tables built from it, and their coverage of silver. Which snapshot a service date uses is in `docs/decisions/0002-gtfs-snapshot-per-service-date.md`.
