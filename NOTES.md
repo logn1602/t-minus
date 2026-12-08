@@ -2,6 +2,35 @@
 
 Running log of what was tried, what broke, and why. Newest first.
 
+## 2026-12-07: the held set on 9 days
+
+Gold rebuilt on 9 complete days, 11-28 to 12-06, with the rules of the entry below. All 126 dbt tests pass. Green and Orange had modified service on 12-04 to 12-06 and are correctly out of the baselines on those days: none of their 40,019 segments or 44,871 headways is in a baseline, and their baseline cells end on 12-03. So for Green and Orange, the baselines and the hold check gain only 12-03.
+
+**The held set gained Kenmore to Hynes, Green-B eastbound,** at +43.35 s, 3.35 s over `hold_excess_s`. Its starts' excess p90 is +171.0 s, but its mid-trip runs have a long tail of their own (+127.65 s). The four held pairs, with the 5-day value in brackets: Lechmere on Green-E +85.0 s (+65), Park Street on Green-B +57.65 s (+50.4), Park Street on Green-C +48.85 s (+64.7) and Kenmore +43.35 s (+25.5). The highest of the rest is Longwood Medical Area to Museum of Fine Arts on Green-E eastbound, +34.1 s on 23 starts. `from_holding_point` marks 993 segments (722 on 5 days).
+
+Kenmore to Hynes per day. The excess is against the pair's mid-trip median in the same hour of week, as in the model. Each of its hours of week comes from one day, so each day is measured against its own hourly medians.
+
+| day | starts | start excess p90, s | mid-trip runs | mid-trip excess p90, s | difference, s | all days but this one, s |
+|---|---|---|---|---|---|---|
+| 11-28 Sat | 17 | +147.8 | 73 | +143.5 | +4.3 | +48.6 |
+| 11-29 Sun | 17 | +185.7 | 69 | +189.8 | -4.1 | +47.4 |
+| 11-30 Mon | 27 | +158.0 | 90 | +160.1 | -2.1 | +49.7 |
+| 12-01 Tue | 20 | +158.4 | 96 | +131.0 | +27.4 | +45.45 |
+| 12-02 Wed | 18 | +164.1 | 103 | +80.6 | +83.5 | +33.7 |
+| 12-03 Thu | 21 | +197.0 | 89 | +55.7 | +141.3 | +25.5 |
+
+- Two days, not one. Kenmore is over 40 s only on 12-02 and 12-03, and without either of them the pair is under the threshold. Without 12-03 it is +25.5 s, exactly the 5-day value.
+- The starts' p90 is +148 to +197 s every day. What changes is the mid-trip tail, short on 12-02 and 12-03 (+80.6 and +55.7 s against +131 to +190 s on the other days). The hold says as much about those two days' mid-trip runs as about the starts.
+- +43.35 s is under the p99 of the bootstrap noise for 120 starts (+56.5 s; p95 +40.0 s). So is Lechmere on Green-E (+85.0 s against +131.8 s, on 27 starts). The bootstrap draws runs independently, so it leaves out day-to-day swings like these.
+
+**Park Street C slid to +48.85 s.** With same-trip starts only it is +29.25 s, under the threshold: its 24 linked starts (+69.85 s on their own) keep it held. It is over 40 s on 3 of 6 days, 11-28 to 11-30, and under on 12-01 to 12-03.
+
+**Unchecked starts stay in the baseline, however slow.** A pair with fewer than 20 hour-matched starts is `too_few_starts`, and its starts stay in the baseline as unchecked: 786 samples at 159 pairs. The largest differences are Newton Centre to Chestnut Hill on Green-D eastbound (+368.1 s, 8 starts), Government Center to State on Blue eastbound (+246.8 s, 9), Kenmore to Fenway on Green-D westbound (+181.05 s, 3) and Fields Corner to Savin Hill on Red northbound (+177.6 s, 3). All 23 of their starts are in the baseline, the parked Blue train (B-548CF5E5, 2,015 s on 12-02) among them.
+
+**For the 3-week recheck**, two options:
+1. Hold a pair only when the excess shows on several separate days, not only in the pooled p90. For example, over 40 s on at least 3 days with 5 or more hour-matched starts each. On this build that keeps Park Street B (5 of 6 days) and C (3 of 6) and releases Kenmore (2 of 6) and Lechmere on Green-E (2 days with 5 starts or more, both over). Of the 29 pairs it doesn't hold, none is over 40 s on more than 2 such days.
+2. Keep `too_few_starts` starts out of the baselines, as held starts are. On this build that takes out 786 samples (0.3% of 241,532) and empties 2 of 33,627 cells, one of them the cell holding only the parked Blue train. No segment loses its baseline: the three always-first segments are `too_few_mid_trip`.
+
 ## 2026-12-07: trip starts, trip id changes and long segments in gold
 
 Branch `gold-trip-starts` makes the two gold changes the 12-03 entry recommends, and adds a hold rule for trip starts and an upper bound on a segment's duration. Gold only: silver and ingest are unchanged, so the VM is not affected. All numbers are from the 11-28 to 12-02 build.
