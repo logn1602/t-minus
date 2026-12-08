@@ -11,7 +11,7 @@ import pytest
 
 from processing import gtfs_snapshots
 from tests.gold_fixtures import (
-    DAYS, SNAP_A, SNAP_B, at_8, is_departure, run_dbt, write_reference, write_silver,
+    DAYS, HOLD_VARS, SNAP_A, SNAP_B, at_8, is_departure, run_dbt, write_reference, write_silver,
 )
 
 D24, D26, D30, D01, D02 = (date(2026, 11, 24), date(2026, 11, 26), date(2026, 11, 30),
@@ -25,7 +25,7 @@ def built(tmp_path_factory):
     data = tmp / "data"
     root = write_reference(data, tmp)
     write_silver(data)
-    result = run_dbt(data, tmp / "out")
+    result = run_dbt(data, tmp / "out", extra_vars=HOLD_VARS)
     assert result.success, result.exception
     return {"data": data, "out": tmp / "out", "gtfs": root}
 
@@ -289,6 +289,35 @@ def test_only_segments_from_a_pattern_origin_leave_the_baseline_as_starts(built)
     }
 
 
+def test_trip_starts_at_a_holding_point_leave_the_baseline(built):
+    def num(x):
+        return round(x, 6) if isinstance(x, float) else x
+
+    cols = ("n_starts", "n_starts_matched", "n_mid", "start_excess_p90", "mid_excess_p90",
+            "excess_diff_s", "status")
+    holds = {(r["route_id"], r["direction_id"], r["from_station"], r["to_station"]):
+             tuple(num(r[c]) for c in cols) for r in rows(built, "trip_start_holds")}
+    assert holds == {
+        # 12-01, hour 32: v24 and v25 start at Beta and take 300 and 260 s to Alpha;
+        # v21 and v23 run it mid-trip in 120 and 130 s (median 125)
+        ("Red", 1, "place-b", "place-a"): (2, 2, 2, 171, 4, 167, "held"),
+        # v26's start has no mid-trip run in its hour
+        ("Red", 0, "place-b", "place-d"): (1, 0, 2, None, 0, None, "too_few_starts"),
+    }
+    segs = {(r["service_date"], r["vehicle_id"], r["from_station"]): r
+            for r in rows(built, "segment_travel_times")}
+    flags = ("from_trip_start", "start_hold_status", "from_holding_point", "in_baseline")
+    assert tuple(segs[(D01, "v24", "place-b")][f] for f in flags) == (True, "held", True, False)
+    assert tuple(segs[(D01, "v25", "place-b")][f] for f in flags) == (True, "held", True, False)
+    assert tuple(segs[(D01, "v26", "place-b")][f] for f in flags) == (True, "too_few_starts", False, True)
+    assert tuple(segs[(D01, "v21", "place-b")][f] for f in flags) == (False, None, False, True)
+    assert tuple(segs[(D01, "v21", "place-c")][f] for f in flags) == (True, None, False, False)  # origin
+    # Thanksgiving is out of the pool, and no start in it shares v27's pair
+    assert tuple(segs[(D26, "v27", "place-b")][f] for f in flags) == (True, "no_pool_starts", False, False)
+    assert sorted(k for k, r in segs.items() if r["from_holding_point"]) == [
+        (D01, "v24", "place-b"), (D01, "v25", "place-b"),
+    ]
+
 
 # baselines and gold_quality
 
@@ -324,6 +353,7 @@ def test_segment_baseline_leaves_out_origins_and_coupled_duplicates(built):
         ("Red", "place-b", "place-c", 32): (4, 2, 180, 182.5),
         ("Red", "place-b", "place-d", 32): (1, 1, 190, 190),   # v26's trip start
         ("Red", "place-b", "place-a", 8): (1, 1, 120, 120),    # v20, linked at Beta
+        ("Red", "place-b", "place-a", 32): (2, 1, 125, 125),   # v21 and v23; v24 and v25 held
     }
     c = cells[("Red", "place-b", "place-c", 8)]
     assert (c["from_station_name"], c["to_station_name"], c["n_inferred"]) == ("Beta", "Gamma", 1)
@@ -350,10 +380,15 @@ def test_gold_quality_counts_every_cause(built):
         "pairs_linked_by_departure": 2,
         "segments": 20, "segments_linked_by_departure": 2, "segments_coupled_duplicate": 3,
         "segments_from_pattern_origin": 14, "segments_from_trip_start": 14,
+        "segments_from_holding_point": 0, "segments_start_unchecked": 0,
         "segments_implausible_duration": 1, "segments_implausible_overtaken": 1,
-        "segments_in_baseline": 5,
+        "segments_in_baseline": 5, "held_pairs": ["Red/1/place-b>place-a"],
     }
     assert [(q[d]["headways"], q[d]["headways_in_baseline"]) for d in (D24, D26, D01, D02)] == [
-        (3, 3), (3, 0), (5, 3), (0, 0),   # holiday: none; 12-01: Red only
+        (3, 3), (5, 0), (5, 3), (0, 0),   # holiday: none; 12-01: Red only
     ]
+    # v24 and v25 held at Beta; v26 and Thanksgiving's v27 unchecked
+    assert [(q[d]["segments_from_holding_point"], q[d]["segments_start_unchecked"])
+            for d in (D24, D26, D01, D02)] == [(0, 0), (0, 1), (2, 1), (0, 0)]
+    assert all(r["held_pairs"] == ["Red/1/place-b>place-a"] for r in q.values())
     assert (q[D02]["arrivals"], q[D02]["baseline_status"]) == (0, "partial")

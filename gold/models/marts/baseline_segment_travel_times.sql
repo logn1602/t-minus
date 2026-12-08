@@ -2,10 +2,11 @@
 -- per route, direction, station pair and hour of week of the from arrival
 -- (Boston clock, Monday 00:00 is 0), from the segments marked in_baseline:
 -- days in the baseline, routes without modified service that day, no coupled
--- duplicates (a coupled train counts once) and no segments from a pattern
--- origin (they can include the layover). n and n_days show how thin a cell
--- is; n_linked and n_trip_start how much of it is linked across a trip_id
--- change or starts a trip away from an origin.
+-- duplicates (a coupled train counts once), no segments from a pattern origin
+-- (they can include the layover) or from a holding point, and none over the
+-- duration bound. n and n_days show how thin a cell is; n_linked and
+-- n_trip_start how much of it is linked across a trip_id change or starts a
+-- trip away from an origin.
 with samples as (
     select * from {{ ref('segment_travel_times') }}
     where in_baseline

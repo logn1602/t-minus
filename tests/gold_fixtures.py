@@ -11,8 +11,12 @@ Days, all with arrivals at 08:00 Boston plus the offsets below:
   11-24 Tue  A, typical
   11-26 Thu  B, Thanksgiving (holiday)
   11-30 Mon  B, typical: the main case, see MAIN
-  12-01 Tue  B, typical for Red, modified service for Green-X
+  12-01 Tue  B, typical for Red, modified service for Green-X; trip starts
+             held at Beta northbound
   12-02 Wed  partial (bronze did not cover the day)
+
+The hold check needs 20 starts and 20 mid-trip runs per station pair; the
+fixture has two of each, so the builds pass HOLD_VARS.
 """
 
 import json
@@ -34,6 +38,8 @@ ROUTES = ["Red", "Green-X"]
 
 SNAP_A = "2026-11-20_fall-2026-2026-11-20t12-00-00-00-00-version-a"
 SNAP_B = "2026-12-03_winter-2027-2026-12-03t14-41-27-00-00-version-d"
+
+HOLD_VARS = {"hold_min_starts": 2, "hold_min_mid": 2}
 
 
 # 08:00 Boston (EST, UTC-5) on each day.
@@ -78,6 +84,7 @@ DAYS = {
     date(2026, 11, 26): (True, [
         ("v1", "Red", 0, "t1", [("a1", 0), ("b0", 120), ("c0", 300)]),
         ("v2", "Red", 0, "t2", [("a1", 900), ("b0", 1020), ("c0", 1200)]),
+        ("v27", "Red", 0, "t11", [("b0", 2000), ("c0", 2180)]),                    # starts at Beta
     ]),
     date(2026, 11, 30): (True, MAIN),
     date(2026, 12, 1): (True, [
@@ -86,6 +93,10 @@ DAYS = {
         ("v26", "Red", 0, "t10", [("b0", 2000), ("d0", 2190)]),                    # starts one station out
         ("v8", "Green-X", 0, "x1", [("g0", 100), ("h0", 400)]),
         ("v10", "Green-X", 0, "x3", [("g0", 700), ("h0", 1000)]),
+        ("v21", "Red", 1, "n21", [("c1", 0), ("b1", 180), ("a1", 300)]),
+        ("v23", "Red", 1, "n23", [("d1", 1200), ("b1", 1400), ("a1", 1530)]),
+        ("v24", "Red", 1, "n24", [("b1", 2000), ("a1", 2300)]),                    # trip starts at Beta,
+        ("v25", "Red", 1, "n25", [("b1", 2600), ("a1", 2860)]),                    # held there
     ]),
     date(2026, 12, 2): (False, [
         ("v1", "Red", 0, "t1", [("a1", 0), ("b0", 100)]),
@@ -172,15 +183,17 @@ def _env(**values):
                 os.environ[k] = v
 
 
-def run_dbt(data, gold, *args):
-    """dbt build over data, writing gold to gold/. Returns the dbtRunnerResult."""
+def run_dbt(data, gold, *args, extra_vars=None):
+    """dbt build over data, writing gold to gold/, with extra_vars added to
+    --vars. Returns the dbtRunnerResult."""
     from dbt.cli.main import dbtRunner
 
     gold.mkdir(parents=True, exist_ok=True)
+    dbt_vars = {"data_dir": str(data), "routes": ROUTES, **(extra_vars or {})}
     with _env(GOLD_DUCKDB=str(gold / "gold.duckdb"), GOLD_DIR=str(gold), DO_NOT_TRACK="1"):
         return dbtRunner().invoke([
             "build", "--project-dir", str(GOLD_PROJECT), "--profiles-dir", str(GOLD_PROJECT),
             "--target-path", str(gold / "target"), "--log-path", str(gold / "logs"),
-            "--vars", json.dumps({"data_dir": str(data), "routes": ROUTES}),
+            "--vars", json.dumps(dbt_vars),
             "--exclude", "tag:hand_checked", "--quiet", *args,
         ])

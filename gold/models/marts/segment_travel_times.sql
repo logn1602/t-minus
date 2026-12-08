@@ -25,8 +25,16 @@
 --
 -- from_trip_start: the from arrival is the first of its trip. Away from a
 -- pattern origin that is a trip starting one station out from a terminal
--- that turns trains around in place, or in the middle of a line. Those look
--- like running segments, so they stay in the baseline.
+-- that turns trains around in place, or in the middle of a line. Most of
+-- those look like running segments and stay in the baseline.
+--
+-- start_hold_status: for a trip start away from a pattern origin, the status
+-- of its station pair in trip_start_holds, or no_pool_starts when the pair has
+-- no starts in the pool (they are all on days or routes out of the baseline,
+-- coupled duplicates or implausible). Null on other segments.
+-- from_holding_point: the pair is held, so starts there wait before leaving
+-- (Park Street westbound on Green-B and Green-C). The baseline leaves these
+-- out.
 --
 -- implausible_duration: travel_s is over max_segment_s (3600 s), too long for
 -- a run between two adjacent stations, so the train was parked in between.
@@ -39,10 +47,21 @@
 --
 -- in_baseline (decision 7): the day is in the baseline, the route has no
 -- modified service that day, and the segment is not coupled_duplicate,
--- from_pattern_origin or implausible_duration.
+-- from_pattern_origin, from_holding_point or implausible_duration.
 with pairs as (
-    select * from {{ ref('int_segment_pairs') }}
-    where same_trip or linked_by_departure
+    select
+        s.*,
+        case
+            when s.from_trip_start and not s.from_pattern_origin
+                then coalesce(h.status, 'no_pool_starts')
+        end as start_hold_status
+    from {{ ref('int_segment_pairs') }} as s
+    left join {{ ref('trip_start_holds') }} as h
+        on h.route_id = s.route_id
+        and h.direction_id = s.direction_id
+        and h.from_station = s.from_station
+        and h.to_station = s.to_station
+    where s.same_trip or s.linked_by_departure
 ),
 
 overtaken as (
@@ -95,11 +114,16 @@ select
     p.coupled_duplicate,
     p.from_pattern_origin,
     p.from_trip_start,
+    p.start_hold_status,
+    coalesce(p.start_hold_status = 'held', false) as from_holding_point,
     p.implausible_duration,
     o.overtaken_by,
     p.inferred_any,
     p.max_window_s,
-    p.in_pool and not p.from_pattern_origin and not p.implausible_duration as in_baseline
+    p.in_pool
+        and not p.from_pattern_origin
+        and not coalesce(p.start_hold_status = 'held', false)
+        and not p.implausible_duration as in_baseline
 from pairs as p
 left join overtaken as o
     on o.service_date = p.service_date

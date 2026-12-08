@@ -164,6 +164,17 @@ models:
         data_tests: [not_null]
       - name: from_trip_start
         data_tests: [not_null]
+      - name: start_hold_status
+        description: The trip_start_holds status of the pair for a trip start away from a pattern origin, or no_pool_starts. Null on other segments.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [held, normal, too_few_starts, too_few_mid_trip, no_pool_starts]
+          - not_null:
+              config:
+                where: "from_trip_start and not from_pattern_origin"
+      - name: from_holding_point
+        data_tests: [not_null]
       - name: implausible_duration
         data_tests: [not_null]
       - name: overtaken_by
@@ -174,6 +185,26 @@ models:
                 where: "implausible_duration"
       - name: in_baseline
         data_tests: [not_null]
+
+  - name: trip_start_holds
+    description: The hold check for trip starts away from a pattern origin, one row per station pair with such starts in the pool (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [route_id, direction_id, from_station, to_station]
+    columns:
+      - name: n_starts
+        data_tests: [not_null, positive]
+      - name: n_starts_matched
+        data_tests: [not_null]
+      - name: n_mid
+        data_tests: [not_null]
+      - name: status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [held, normal, too_few_starts, too_few_mid_trip]
 
   - name: baseline_station_headways
     description: Headways per station, route, direction, branch and hour of week, from in_baseline headways (ADR 0003).

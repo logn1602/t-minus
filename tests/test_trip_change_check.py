@@ -5,15 +5,20 @@ import json
 from datetime import date, timedelta
 
 import duckdb
+import pyarrow.parquet as pq
 import pytest
 import yaml
 
 from processing.build_silver import build_day
 from scripts import trip_change_check as tcc
 from tests.bronze_fixtures import MON, Feed, write_part
-from tests.gold_fixtures import GOLD_PROJECT, at_8, run_dbt, write_reference, write_silver
+from tests.gold_fixtures import (
+    GOLD_PROJECT, HOLD_VARS, at_8, run_dbt, write_reference, write_silver,
+)
 
 D30 = date(2026, 11, 30)
+# The fixture's build uses HOLD_VARS; the script takes the same minimums.
+HOLD_VARS_SCRIPT = {"min_starts": HOLD_VARS["hold_min_starts"], "min_mid": HOLD_VARS["hold_min_mid"]}
 
 
 @pytest.fixture(scope="module")
@@ -22,7 +27,7 @@ def built(tmp_path_factory):
     data = tmp / "data"
     write_reference(data, tmp)
     write_silver(data)
-    result = run_dbt(data, tmp / "gold")
+    result = run_dbt(data, tmp / "gold", extra_vars=HOLD_VARS)
     assert result.success, result.exception
     return data, tmp / "gold"
 
@@ -46,8 +51,8 @@ def test_old_segments_follow_gold_before_the_branch(built):
     got = c.sql("""select service_date, count(*), count(*) filter (where from_trip_start),
                    count(*) filter (where in_baseline) from old_segments group by 1 order by 1""").fetchall()
     assert got == [
-        (date(2026, 11, 24), 4, 2, 2), (date(2026, 11, 26), 4, 2, 0),   # holiday
-        (D30, 18, 14, 4), (date(2026, 12, 1), 7, 5, 2),                 # Green-X modified on 12-01
+        (date(2026, 11, 24), 4, 2, 2), (date(2026, 11, 26), 5, 3, 0),   # holiday
+        (D30, 18, 14, 4), (date(2026, 12, 1), 13, 9, 4),                # Green-X modified on 12-01
     ]
 
 
@@ -71,48 +76,92 @@ def test_a_trip_change_break_between_the_two_arrivals_is_named(built):
 def test_trip_starts_are_split_by_pattern_origin(built):
     s = tcc.trip_starts(con(built))
     # (n, ADDED, coupled): v9, v11 and v14 are coupled duplicates at Gee;
-    # v26 starts at Beta on 12-01, one station out
-    assert s["starts"] == {True: (22, 0, 3), False: (1, 0, 0)}
-    # Beta to Delta's mid-trip runs (v3 and v4 on 11-30) have a median of 180 s; v26 took 190
-    assert s["excess"] == {False: (1, 1, 10.0, 10.0, 0, 0)}
+    # v24, v25 and v26 start at Beta on 12-01, v27 on 11-26
+    assert s["starts"] == {True: (24, 0, 3), False: (4, 0, 0)}
+    # against the mid-trip medians of their pairs: v27 0, v26 +10, v25 +135, v24 +175
+    assert s["excess"] == {False: (4, 4, 72.5, 163.0, 2, 0)}
+    # Beta has two starts over +120 s, fewer than a holding point needs
     assert s["origin_not_start"] == [] and s["no_mid"] == [] and s["holding"] == []
 
 
 def test_both_changes_compare_the_baseline_samples(built):
-    b = tcc.both_changes(con(built))
-    # the pattern rule brings in v26's start, the link v19's and v20's Beta to Alpha
-    # (this check has no duration bound, as in the notes)
-    assert b["sizes"] == {"now": (8, 3, 2), "pattern": (9, 4, 2), "both": (11, 5, 3)}
-    assert (b["lost"], b["shared"], b["moved_10"]) == (0, 3, 0)
-    assert b["new_segments"] == [("Red", 1, "Beta", "Alpha", 2)] and b["dropped_segments"] == []
+    c = con(built)
+    b = tcc.both_changes(c)
+    # the pattern rule brings in the starts of v24, v25 and v26, the link v19's
+    # and v20's Beta to Alpha (this check has no duration bound or hold rule, as
+    # in the notes); v24 and v25 move Beta to Alpha at hour 32 from 125 to 195 s
+    assert b["sizes"] == {"now": (10, 4, 3), "pattern": (13, 5, 3), "both": (15, 6, 3)}
+    assert (b["lost"], b["shared"], b["moved_10"]) == (0, 4, 1)
+    assert b["by_thickness"] == {False: (4, 1, 0, 1, 0)} and b["big_moves"] == []
+    assert b["new_segments"] == [] and b["dropped_segments"] == []
+    # without 12-01's northbound trips, Beta to Alpha only gets a baseline from the link
+    c.execute("delete from pairs where service_date = '2026-12-01' and direction_id = 1")
+    assert tcc.both_changes(c)["new_segments"] == [("Red", 1, "Beta", "Alpha", 2)]
 
 
 def test_added_share_counts_arrivals_on_complete_days(built):
     data, _ = built
     a = tcc.added_share(con(built), data / "silver" / "stop_events_quality")
-    assert (a["arrivals"], a["added"]) == (67, 2)   # 6 + 6 + 43 + 12; v19's and v20's at Alpha
+    assert (a["arrivals"], a["added"]) == (79, 2)   # 6 + 8 + 43 + 22; v19's and v20's at Alpha
     assert a["lines"] == [{"line": "Red", "trip_ids": 2, "arrivals": 2, "median": 1.0,
-                           "one_arrival": 2, "line_arrivals": 46}]
+                           "one_arrival": 2, "line_arrivals": 58}]
 
 
 def test_the_thresholds_are_the_ones_gold_uses():
     gold_vars = yaml.safe_load((GOLD_PROJECT / "dbt_project.yml").read_text())["vars"]
-    assert gold_vars["max_segment_s"] == tcc.MAX_SEGMENT_S
+    assert (gold_vars["max_segment_s"], gold_vars["hold_excess_s"], gold_vars["hold_min_starts"],
+            gold_vars["hold_min_mid"]) == (tcc.MAX_SEGMENT_S, tcc.HOLD_EXCESS_S,
+                                           tcc.HOLD_MIN_STARTS, tcc.HOLD_MIN_MID)
+
+
+def pair_rows(pairs):
+    return [(p["route_id"], p["direction_id"], p["from_station"], p["to_station"], p["n_starts"],
+             p["n_matched"], p["n_mid"], p["status"]) for p in pairs]
 
 
 def test_the_hold_check_needs_enough_runs_on_both_sides(built):
-    # The one trip start away from an origin: v26 at Beta on 12-01, against
-    # two mid-trip runs of Beta to Delta (v3 and v4, 11-30, another hour).
+    # Trip starts away from an origin in the pool: v24 and v25 at Beta
+    # northbound on 12-01, with v21's and v23's mid-trip runs in the same hour,
+    # and v26 at Beta southbound, whose pair has mid-trip runs on 11-30 only.
     c = con(built)
     h = tcc.hold_check(c)
-    assert [(p["route_id"], p["direction_id"], p["from_station"], p["to_station"], p["n_starts"],
-             p["n_starts_same"], p["n_matched"], p["n_mid"], p["status"]) for p in h["pairs"]] == [
-        ("Red", 0, "place-b", "place-d", 1, 1, 0, 2, "too_few_mid_trip"),
+    assert pair_rows(h["pairs"]) == [
+        ("Red", 1, "place-b", "place-a", 2, 2, 2, "too_few_mid_trip"),
+        ("Red", 0, "place-b", "place-d", 1, 0, 2, "too_few_mid_trip"),
     ]
     assert h["checked"] == [] and h["no_mid"] == [] and h["few_over_300"] == []
-    assert h["by_status"]["too_few_mid_trip"] == (1, 1, 0)
-    assert h["few"] == (1, 1, 10.0, 10.0, 0, 0)   # 190 s against their median of 180
-    assert tcc.hold_check(c, min_starts=1, min_mid=1)["pairs"][0]["status"] == "too_few_starts"
+    assert h["by_status"]["too_few_mid_trip"] == (2, 3, 2)
+    # against each pair's mid-trip median over all hours: +175, +135 and +10
+    assert h["few"] == (2, 3, 135.0, 167.0, 2, 0)
+
+
+def test_the_hold_check_holds_a_pair_whose_starts_run_slow(built):
+    h = tcc.hold_check(con(built), **HOLD_VARS_SCRIPT)
+    assert pair_rows(h["pairs"]) == [
+        ("Red", 1, "place-b", "place-a", 2, 2, 2, "held"),
+        ("Red", 0, "place-b", "place-d", 1, 0, 2, "too_few_starts"),
+    ]
+    [held] = h["checked"]
+    # start excess +175 and +135 (p90 171), mid-trip -5 and +5 (p90 4)
+    assert (held["raw_diff"], held["diff"], held["diff_same"], held["mid_x90"]) == pytest.approx(
+        (167, 167, 167, 4))
+    # two draws from -5 and +5 give a p90 of -5, +4 or +5: the noise tops out at +1
+    assert (held["null_p95"], held["null_p99"]) == pytest.approx((1, 1))
+    assert h["noisy_held"] == [] and h["gap"] == (pytest.approx(167), None)
+    assert h["few"] == (1, 1, 10.0, 10.0, 0, 0)   # v26: 190 s against 180
+
+
+def test_the_hold_check_is_the_one_gold_runs(built):
+    _, gold = built
+    h = tcc.hold_check(con(built), **HOLD_VARS_SCRIPT)
+    script = {tuple(p[k] for k in ("route_id", "direction_id", "from_station", "to_station")):
+              (p["n_starts"], p["n_matched"], p["n_mid"], p["diff"], p["status"]) for p in h["pairs"]}
+    gold_rows = pq.read_table(gold / "trip_start_holds.parquet").to_pylist()
+    assert script == {
+        (r["route_id"], r["direction_id"], r["from_station"], r["to_station"]):
+        (r["n_starts"], r["n_starts_matched"], r["n_mid"], r["excess_diff_s"], r["status"])
+        for r in gold_rows
+    }
 
 
 def test_quantile_is_duckdbs_quantile_cont():
@@ -133,8 +182,8 @@ def test_the_bootstrap_is_seeded_by_the_pair():
 
 def test_the_duration_tail_lists_every_segment_over_the_bound(built):
     d = tcc.duration_tail(con(built))
-    # v11 at Gee, 394 s; away from an origin the longest is 190 s (v2 and v26 on 12-01)
-    assert (d["same_trip_max"], d["longest_below"], d["shortest_above"]) == (394.0, 190.0, 3770.0)
+    # v11 at Gee, 394 s; away from an origin the longest is v24's 300 s on 12-01
+    assert (d["same_trip_max"], d["longest_below"], d["shortest_above"]) == (394.0, 300.0, 3770.0)
     # v19 parked at Beta while v20 went by
     assert d["over"] == [("Red", 1, "Beta", "Alpha", D30, "v19", 3770.0, False, True, 1)]
     assert d["long"] == []

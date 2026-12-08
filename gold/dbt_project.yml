@@ -26,6 +26,15 @@ vars:
   # A segment longer than this is implausible as a run between two adjacent
   # stations: the train was parked (ADR 0003, decision 6).
   max_segment_s: 3600
+  # The hold check for trip starts away from a pattern origin (ADR 0003,
+  # decision 6, trip_start_holds): a station pair is held when the p90 of its
+  # starts' hour-matched excess is more than hold_excess_s over that of its
+  # mid-trip runs, given at least hold_min_starts hour-matched starts and
+  # hold_min_mid mid-trip runs. Set on 5 days of data; to be checked again
+  # with 3 weeks or more.
+  hold_excess_s: 40
+  hold_min_starts: 20
+  hold_min_mid: 20
   # Routes gold expects (accepted_values tests). Tests pass their own.
   routes: [Red, Orange, Blue, Green-B, Green-C, Green-D, Green-E, Mattapan]
 
