@@ -719,25 +719,33 @@ def hold_check(con, min_starts: int = HOLD_MIN_STARTS, min_mid: int = HOLD_MIN_M
 
 def duration_tail(con) -> dict:
     """The upper bound on a segment's duration, and the overtaking check on
-    every segment past it and on the long ones away from an origin."""
+    every segment past it and on the long ones away from an origin.
+
+    started_during counts the other runs of the pair whose from arrival falls
+    inside the segment, overtakers included. On a segment nobody overtook it
+    tells a held-up line (others started behind it) from a pair nobody else
+    ran, where the check says nothing."""
     same_trip_max = _one(con, "select max(travel_s) from runs where same_trip")[0]
     below, above = _one(con, f"""
         select max(travel_s) filter (where travel_s <= {MAX_SEGMENT_S}),
             min(travel_s) filter (where travel_s > {MAX_SEGMENT_S})
         from runs where not at_origin""")
+    others = """
+        (select count(*) from runs as o
+         where o.service_date = r.service_date
+            and o.route_id = r.route_id
+            and o.direction_id = r.direction_id
+            and o.from_station = r.from_station
+            and o.to_station = r.to_station
+            and o.vehicle_id <> r.vehicle_id
+            and not o.coupled
+            and o.arrival_time > r.arrival_time
+            and {cond})"""
     listed = _all(con, f"""
         select r.route_id, r.direction_id, r.from_station_name, r.to_station_name,
             r.service_date, r.vehicle_id, r.travel_s, r.at_origin, r.linked,
-            (select count(*) from runs as o
-             where o.service_date = r.service_date
-                and o.route_id = r.route_id
-                and o.direction_id = r.direction_id
-                and o.from_station = r.from_station
-                and o.to_station = r.to_station
-                and o.vehicle_id <> r.vehicle_id
-                and not o.coupled
-                and o.arrival_time > r.arrival_time
-                and o.next_arrival_time < r.next_arrival_time) as overtaken_by
+            {others.format(cond="o.next_arrival_time < r.next_arrival_time")} as overtaken_by,
+            {others.format(cond="o.arrival_time < r.next_arrival_time")} as started_during
         from runs as r
         where r.travel_s > {MAX_SEGMENT_S} or (r.travel_s >= {LONG_RUN_S} and not r.at_origin)
         order by r.travel_s desc, r.service_date, r.vehicle_id""")
@@ -987,8 +995,8 @@ def _render_duration(d: dict) -> list[str]:
     def rows(listed, origin):
         return [(route, direction, f, t, day, vehicle, _n(round(s)),
                  *(("yes" if at_origin else "no",) if origin else ()),
-                 "yes" if linked else "no", _n(k))
-                for route, direction, f, t, day, vehicle, s, at_origin, linked, k in listed]
+                 "yes" if linked else "no", _n(k), _n(started))
+                for route, direction, f, t, day, vehicle, s, at_origin, linked, k, started in listed]
 
     over, long = d["over"], d["long"]
     below, above = d["longest_below"], d["shortest_above"]
@@ -1003,14 +1011,20 @@ def _render_duration(d: dict) -> list[str]:
            + " and the shortest over it "
            + (f"{_n(round(above))} s" if above is not None else "none") + "."
            + (f" The bound is {MAX_SEGMENT_S / below:.1f} times the longest one below it." if below else ""),
-           f"- {_n(sum(1 for r in over if r[-1] > 0))} of the {_n(len(over))} segments over the "
-           "bound are overtaken.", ""]
+           f"- {_n(sum(1 for r in over if r[9] > 0))} of the {_n(len(over))} segments over the "
+           "bound are overtaken.",
+           "- started during: other runs of the pair whose from arrival falls inside the segment, "
+           "overtakers included.", ""]
     out += _table(["route", "direction", "from", "to", "day", "vehicle", "travel, s",
-                   "from an origin", "linked", "overtaken by"], rows(over, True))
+                   "from an origin", "linked", "overtaken by", "started during"], rows(over, True))
+    behind = sum(1 for r in long if r[9] == 0 and r[10] > 0)
+    alone = sum(1 for r in long if r[10] == 0)
     out += ["", f"Segments away from a pattern origin from {_n(LONG_RUN_S)} s up to the bound: "
-            f"{_n(len(long))}, {_n(sum(1 for r in long if r[-1] > 0))} of them overtaken.", ""]
+            f"{_n(len(long))}, {_n(sum(1 for r in long if r[9] > 0))} of them overtaken. In "
+            f"{_n(behind)} another train started the pair during the segment without passing it; in "
+            f"{_n(alone)} no other train ran the pair meanwhile, so the check says nothing.", ""]
     out += _table(["route", "direction", "from", "to", "day", "vehicle", "travel, s", "linked",
-                   "overtaken by"], rows(long, False))
+                   "overtaken by", "started during"], rows(long, False))
     out.append("")
     return out
 

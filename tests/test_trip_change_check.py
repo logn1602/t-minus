@@ -185,8 +185,27 @@ def test_the_duration_tail_lists_every_segment_over_the_bound(built):
     # v11 at Gee, 394 s; away from an origin the longest is v24's 300 s on 12-01
     assert (d["same_trip_max"], d["longest_below"], d["shortest_above"]) == (394.0, 300.0, 3770.0)
     # v19 parked at Beta while v20 went by
-    assert d["over"] == [("Red", 1, "Beta", "Alpha", D30, "v19", 3770.0, False, True, 1)]
+    assert d["over"] == [("Red", 1, "Beta", "Alpha", D30, "v19", 3770.0, False, True, 1, 1)]
     assert d["long"] == []
+
+
+def test_a_long_segment_says_whether_another_train_ran_the_pair_meanwhile(built):
+    c = con(built)
+    # two made-up slow runs from Beta to Alpha after v25's on 12-01: v29 starts
+    # behind v28 and does not pass it, and nobody starts behind v29
+    for vehicle, start, end in (("v28", 2900, 4300), ("v29", 2950, 4400)):
+        c.execute(f"""
+            insert into runs
+            select * replace ('{vehicle}' as vehicle_id,
+                arrival_time + interval {start - 2600} second as arrival_time,
+                next_arrival_time + interval {end - 2860} second as next_arrival_time,
+                {float(end - start)} as travel_s)
+            from runs where service_date = '2026-12-01' and vehicle_id = 'v25'""")
+    d = tcc.duration_tail(c)
+    assert [(r[5], r[6], r[9], r[10]) for r in d["long"]] == [("v29", 1450.0, 0, 0), ("v28", 1400.0, 0, 1)]
+    text = "\n".join(tcc._render_duration(d))
+    assert ("In 1 another train started the pair during the segment without passing it; "
+            "in 1 no other train ran the pair meanwhile") in text
 
 
 def test_the_report_renders_every_section(built):
