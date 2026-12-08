@@ -1,7 +1,10 @@
 # 0003: Gold arrival times, headways, segments and baselines
 
 - Date: 2026-12-03
+- Revised: 2026-12-07
 - Status: accepted
+
+**Revision of 2026-12-07.** Segments now cross a trip_id change when silver saw a departure. Trip starts leave the baseline only at a pattern origin or a holding point, and segments over an hour are flagged. Decisions 6 to 8, Quality and tests, Consequences and Alternatives describe the revised rules. The measurements are in NOTES, entries of 2026-12-03 and 2026-12-07.
 
 ## Context
 
@@ -104,17 +107,41 @@ Next and previous follow the vehicle, not the trip, because Green trips added in
 
 A Red train seen only on the trunk flags the spanning headway in both branch groups: it belongs to one of them, and which one is unknown.
 
-### 6. Segments (`int_vehicle_steps`, `int_pattern_adjacency`, `segment_travel_times`)
+### 6. Segments (`int_vehicle_steps`, `int_pattern_adjacency`, `int_segment_pairs`, `segment_travel_times`, `trip_start_holds`)
 
-A segment runs from a vehicle's arrival to its next non-repeat arrival, in arrival_time order, when both are on the same trip, route and direction. It is kept only when the two stations are consecutive on a selected pattern of that route and direction. `travel_s` is arrival to arrival, so it includes the dwell at the from station.
+`int_segment_pairs` pairs each arrival of a vehicle with its next non-repeat arrival, in arrival_time order, when both are on the same route and direction and the two stations are consecutive on a selected pattern. `travel_s` is arrival to arrival, so it includes the dwell at the from station.
+
+A pair is a segment (`segment_travel_times`) when:
+- both arrivals are on the same trip, or
+- the trip_id changes between them and silver has a departure of the vehicle from the from station (any of its stop_ids) after the from arrival and no later than the to arrival (`linked_by_departure`).
+
+Silver only emits a departure when no chain break happened (ADR 0001, rules 5 and 7), so the departure shows the vehicle went on from one station to the next. Its time is not used, and neither is its trip_id. It carries the to-arrival's trip in 1,216 of the 2,051 linked pairs, only the from-arrival's in 798 and a third trip_id in 37. Away from an origin, all three kinds have a median within 4 s of the pair's mid-trip median.
 
 Not segments, counted in `gold_quality`:
 - pairs on one trip that skip a station or leave the patterns (`pairs_not_adjacent`)
-- adjacent pairs where the vehicle's trip_id changes between the two stations (`pairs_trip_changed_adjacent`)
+- adjacent pairs with a trip change and no departure between them (`pairs_trip_changed_adjacent` minus `pairs_linked_by_departure`)
 
 Flags:
 - `coupled_duplicate`: the coupled rule dropped the from arrival, so the train is already measured by the kept vehicle.
-- `from_trip_start`: the from arrival is the first of its trip, so `travel_s` includes any layover. Alewife to Davis has a p50 of 489 s and Braintree to Quincy Adams 839.5 s, against about 130 s for a running segment. Segments that start a trip in the middle of a line match their mid-trip medians (Davis to Porter: 132 against 133 s).
+- `from_pattern_origin`: the from station is the first station of a selected pattern of the route and direction, in the day's snapshot. `travel_s` can include the layover there: Alewife to Davis has a p50 of 489 s and Braintree to Quincy Adams 839.5 s, against about 130 s for a running segment. Arrivals cannot tell layover from dwell.
+- `from_trip_start`: the from arrival is the first of its trip. Away from an origin these mostly look like running segments (Davis to Porter: 132 against 133 s). Three segments are always the first of a trip, because their terminals turn trains around in place: Ball Square to Magoun Square, Englewood Avenue to Dean Road and South Street to Chestnut Hill Avenue.
+- `start_hold_status` and `from_holding_point`: the hold check below.
+- `implausible_duration`: `travel_s` is over `max_segment_s`. On flagged segments only, `overtaken_by` counts the runs of the same pair that day by other vehicles (coupled duplicates left out) with a later from arrival and an earlier to arrival.
+
+**Duration bound.** `max_segment_s` is 3,600 s. On 11-28 to 12-02 no segment on one trip takes more than 2,478 s. Away from a pattern origin the longest segment under an hour takes 2,015 s and the shortest over it 25,350 s, so the bound is 1.8 times the longest one below it. All 12 segments over it are overtaken, 1 to 46 times: the trains were parked. None of the 12 away from an origin between 1,200 and 3,600 s is overtaken, but for 6 of them no other train ran the pair meanwhile, so the check cannot tell.
+
+**Hold check (`trip_start_holds`).** A trip that starts away from a pattern origin can wait at its first station before it leaves. The check runs per route, direction and station pair, on the segments with `in_pool` (decision 7's day, route and coupled rules) that are not implausible:
+- Starts are `from_trip_start` and not `from_pattern_origin`, linked or not. Mid-trip runs are on one trip and not `from_trip_start`.
+- A run's excess is its `travel_s` minus the median of the pair's mid-trip runs in the same hour of week.
+- The pair is `held` when the p90 of its starts' excess is more than `hold_excess_s` (40 s) over the p90 of its mid-trip runs' excess.
+- It needs `hold_min_starts` (20) starts with an hour-matched median and `hold_min_mid` (20) mid-trip runs. Otherwise it is `too_few_starts` or `too_few_mid_trip`, and its starts stay in the baseline.
+- Every start at a held pair is `from_holding_point`. A start whose pair has no starts in the pool is `no_pool_starts`.
+
+Comparing p90 with p90, hour by hour, matters. Starts at Park Street run at other hours than most mid-trip runs, and mid-trip runs from Park Street to Boylston or Kenmore to Hynes have a long tail of their own. Against the mid-trip median, Park Street and Kenmore both look like holding points; raw p90 against raw p90, neither does. Hour-matched, the 28 pairs with enough runs split between +50.4 s and +35.8 s:
+- held: Park Street to Boylston on Green-B and C westbound, and Lechmere to Science Park on Green-E
+- highest of the rest: Quincy Adams to Quincy Center, Red northbound
+
+The gap is narrow: 40 s is 10 s below the lowest held pair and 4 s above the highest of the rest. Lechmere on Green-E is held on 21 starts, inside the noise a bootstrap of its own mid-trip runs gives (p99 +133 s against its +65 s). The held set is recomputed on every build, and `gold_quality.held_pairs` shows it. The threshold and both minimums get checked again with 3 weeks of data or more.
 
 ### 7. Days, and what the baseline uses (`service_days`, `in_baseline` columns)
 
@@ -122,7 +149,7 @@ Flags:
 - **Holidays.** A day is a holiday when any light rail or subway service that day has typicality 3 in `calendar_attributes`, in the day's snapshot (`reference/service_days`).
 - **Modified service.** A route has modified service on a day when it has a typicality 4 service that day.
 - **Headways.** `in_baseline` is true when the day is included (not partial, not a holiday, has a snapshot and a calendar), the route has no modified service that day, and the headway is not `spans_excluded`.
-- **Segments.** `in_baseline` uses the same day and route rules, and also requires the segment to be neither `coupled_duplicate` nor `from_trip_start`.
+- **Segments.** `in_baseline` uses the same day and route rules, and also requires the segment to be none of `coupled_duplicate`, `from_pattern_origin`, `from_holding_point` and `implausible_duration`. Other trip starts stay in, including those the hold check can't decide.
 
 The rules live once, in these columns. The baselines filter on them and `gold_quality` counts them.
 
@@ -137,6 +164,7 @@ Hour of week is the Boston local clock hour of the arrival, with Monday 00:00 to
 
 Each cell has:
 - `n`, `n_days`, `n_inferred`
+- for segments, `n_linked` and `n_trip_start`: how much of the cell is linked across a trip_id change or starts a trip away from an origin
 - p10, p25, p50, p75 and p90 (`quantile_cont`)
 - the mean
 - `first_date` and `last_date`
@@ -148,20 +176,24 @@ Thin cells show in `n` and `n_days`. Nothing is hidden.
 `gold_quality` has one row per service date. It counts each arrival left out of headways once, under the first cause that applies, in this order: repeat, trunk_only, conflict, off_pattern, off_branch. It also counts:
 - coupled drops, and the ones that are not persistent
 - headways: spans_excluded, and in the baseline
-- same-trip pairs, non-adjacent pairs and adjacent pairs with a trip change
-- segments: coupled duplicates, trip starts, and in the baseline
+- same-trip pairs, non-adjacent pairs, adjacent pairs with a trip change, and those linked by a departure
+- segments: linked, coupled duplicates, pattern origins, trip starts, holding points, starts the hold check can't decide, implausible and of those overtaken, and in the baseline
+- `held_pairs`: the build's held station pairs, the same on every row
 
 `tests/gold_quality_adds_up.sql` checks that:
 - arrivals = headway arrivals + each cause
 - headway arrivals = groups + coupled drops + headways
-- same-trip pairs = segments + non-adjacent pairs
+- same-trip pairs + linked pairs = segments + non-adjacent pairs
+- linked pairs are at most the adjacent pairs with a trip change, and each is a segment
 
 Generic tests cover:
 - keys, nulls and accepted values
 - positive headway, travel time, `n` and p50
+- travel time at most `max_segment_s` unless flagged implausible, and `overtaken_by` on every flagged segment
+- a hold status on every trip start away from a pattern origin
 - hour of week within 0 to 167
 
-The singular tests in `gold/tests/hand_checked/` compare 8 cases worked out by hand from silver. pytest builds the models on a hand-written fixture (`tests/gold_fixtures.py`).
+The singular tests in `gold/tests/hand_checked/` compare 10 cases worked out by hand from silver. pytest builds the models on a hand-written fixture (`tests/gold_fixtures.py`).
 
 Run from the repository root:
 
@@ -174,12 +206,14 @@ Marts are written as Parquet to `data/gold/<model>.parquet`. Staging and interme
 
 ## Consequences
 
-- **A first build takes 2.6 s for 5 complete days.** That covers 197,781 arrivals, 195,666 headways and 180,324 segments, with 120 tests. A rebuild gives byte-identical Parquet.
+- **A build takes about 3 s for 5 complete days.** That covers 197,781 arrivals, 195,666 headways and 182,375 segments, with 126 tests (the first build: 2.6 s, 180,324 segments, 120 tests). A rebuild gives byte-identical Parquet.
 - **Trunk-only trains distort Red headways.** The headways that span them are flagged and kept out of the baseline: 264 of 32,370 Red headways, with p50 1,142.5 s against 675 s. Trunk-only trains are 21 trip runs and 152 arrivals.
 - **Not every coupled drop is confirmed.** 38 of the 227 drops are not persistent (32 apart, 6 with no other arrival). Each of those may be a real train missing from the headways: the headway after it is about one headway too long, and 10 s too short at the pair itself. They are not flagged; NOTES lists them.
-- **Trip churn costs segments.** Trips whose trip_id changes at every station lose their segments: 2,358 adjacent pairs, 1.2% of same-route pairs.
+- **Trip churn costs a few segments.** Of the 2,358 adjacent pairs with a trip_id change, 2,051 are linked by a departure. The other 307 stay out: 229 have a trip_change chain break between the stops and 78 a gap in the feed, so nothing shows the vehicle went on.
 - **Some segments are never measured.** A segment over a pattern station that silver never records is never measured. Symphony has no arrivals at all, and Hawes Street and Summit Avenue only westbound, so Prudential to Northeastern and two eastbound Green-C segments are missing. These are 2,298 of the 2,571 non-adjacent pairs.
-- **Origin terminals have no baseline.** Segments from a trip's first arrival (12,721, 7%) are kept but not in the baseline. A segment such as Alewife to Davis therefore has no baseline at all, because every sample starts a trip. Measuring it would need a departure, which silver can't give.
+- **Origin terminals have no baseline.** Segments from a pattern origin (6,908) are kept but not in the baseline, so a segment such as Alewife to Davis has no baseline at all. Measuring it would need a departure time, which silver can't give. Trip starts elsewhere are in the baseline (6,296 samples), including the three segments one station out from a terminal that turns trains around in place, which had none before.
+- **Holding points depend on the data.** The hold check runs on every build, so more days can add or drop a held pair; `gold_quality.held_pairs` shows the set. On 5 days it holds 3 pairs (722 segments, 720 of them in the pool). The 2,419 baseline samples from starts it can't decide stay in. Most look like running segments, but nothing bounds them except `max_segment_s`: a train parked at Government Center on Blue before its first trip is one of them (2,015 s, NOTES 2026-12-07).
+- **Parked trains are flagged, not dropped.** The 12 segments over an hour stay in `segment_travel_times`, out of the baseline. A real delay over an hour would be flagged too; `overtaken_by` 0 says no other train passed it, which on a busy pair points to a delay and on an empty one says nothing.
 - **The baseline is thin.** It is a first baseline: with 5 complete days, each on a different weekday, every cell has `n_days` 1. It gets useful as days accumulate. Holidays and modified days are left out from the start.
 - **A new snapshot can change recent days.** It can change which snapshot a recent day uses (ADR 0002). Gold rows carry `snapshot_id`, so the change shows.
 
@@ -188,5 +222,9 @@ Marts are written as Parquet to `data/gold/<model>.parquet`. Staging and interme
 - **Midpoint of the arrival window.** It adds noise for observed arrivals. For inferred ones its error is larger and skewed late.
 - **Branch from the schedule.** Realtime trip_ids of scheduled trips exist in GTFS `trips.txt`, with their `route_pattern_id`. On the 1,118 resolved Red trips that are in the schedule, it agrees with the station-based branch every time. It would also resolve 13 of the 21 trunk-only runs: trip 77871064, a hand-checked case, is Red-1-0 in the schedule. It does not cover `ADDED-*` trips, and `trips.txt` is not a reference table yet. This is the next step for Red.
 - **Coupled trains by consist.** Pairing vehicles that run together all day, rather than a gap at one station, would need a model of consists. The 10 s gap is simple, its drops are all listed, and 83% are confirmed.
-- **Segments across trip changes.** Following the vehicle instead of the trip would recover the churned trips. It also picks up layovers between trips (up to 27,794 s), so it needs another rule. Not done yet.
-- **Spark or Flink.** The whole build is under 3 s locally, so a scale-out engine is not needed for gold.
+- **Segments across every trip change.** Following the vehicle regardless of trip would also take the 307 pairs with no departure, and it picks up layovers between trips (up to 27,794 s). Decision 6 links only when a departure shows the vehicle went on.
+- **Link only when the departure carries the to-arrival's trip_id.** It recovers 1,216 pairs instead of 2,051, and the other 835 are just as continuous.
+- **Holds from the start p90 against the mid-trip median.** It counts the pair's normal tail as hold, and calls Kenmore (Green-B eastbound) and Lechmere (Green-D) holding points, which they are not when compared like for like.
+- **Holds from raw p90 against raw p90.** It hides Park Street, whose mid-trip runs to Boylston have a long tail at other hours: +11.6 and -0.5 s raw against +50.4 and +64.7 s hour-matched.
+- **Overtaking as the duration rule.** It needs the self-join on every segment, and it can only fire when another train runs the pair, so a train parked late at night or before service would pass. A fixed bound in the empty stretch from 2,015 to 25,350 s is simpler, and overtaking checks it.
+- **Spark or Flink.** The whole build takes about 3 s locally, so a scale-out engine is not needed for gold.

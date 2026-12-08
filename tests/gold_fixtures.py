@@ -11,8 +11,12 @@ Days, all with arrivals at 08:00 Boston plus the offsets below:
   11-24 Tue  A, typical
   11-26 Thu  B, Thanksgiving (holiday)
   11-30 Mon  B, typical: the main case, see MAIN
-  12-01 Tue  B, typical for Red, modified service for Green-X
+  12-01 Tue  B, typical for Red, modified service for Green-X; trip starts
+             held at Beta northbound
   12-02 Wed  partial (bronze did not cover the day)
+
+The hold check needs 20 starts and 20 mid-trip runs per station pair; the
+fixture has two of each, so the builds pass HOLD_VARS.
 """
 
 import json
@@ -35,6 +39,8 @@ ROUTES = ["Red", "Green-X"]
 SNAP_A = "2026-11-20_fall-2026-2026-11-20t12-00-00-00-00-version-a"
 SNAP_B = "2026-12-03_winter-2027-2026-12-03t14-41-27-00-00-version-d"
 
+HOLD_VARS = {"hold_min_starts": 2, "hold_min_mid": 2}
+
 
 # 08:00 Boston (EST, UTC-5) on each day.
 def at_8(d):
@@ -42,9 +48,11 @@ def at_8(d):
 
 
 # A trip: (vehicle, route, direction, trip, [(stop_id, seconds after 08:00), ...]).
-# A stop given as (stop_id, prev_s, event_s, "inferred") is an inferred arrival.
+# A stop given as (stop_id, prev_s, event_s, "inferred") is an inferred arrival,
+# and one given as (stop_id, "departure", event_s) is a departure on that trip.
 MAIN = [
-    ("v1", "Red", 0, "t1", [("a1", 0), ("b0", 120), ("b1", 150), ("c0", 300)]),   # b1: berth repeat
+    ("v1", "Red", 0, "t1", [("a1", 0), ("a1", "departure", 30),                 # same trip: not used
+                            ("b0", 120), ("b1", 150), ("c0", 300)]),             # b1: berth repeat
     ("v3", "Red", 0, "t3", [("a1", 300), ("b0", 420), ("d0", 600)]),
     ("v5", "Red", 0, "t5", [("a1", 450), ("b0", 570)]),                           # trunk only
     ("v2", "Red", 0, "t2", [("a1", 600), ("b0", 720, 760, "inferred"), ("c0", 900)]),
@@ -62,6 +70,10 @@ MAIN = [
     ("v16", "Green-X", 0, "x7", [("g0", 1905)]),                                  # coupled, nothing to check
     ("v17", "Green-X", 0, "x8", [("g0", 2500)]),                                  # new trip_id at the
     ("v17", "Green-X", 0, "x9", [("h0", 2800)]),                                  # next station
+    ("v19", "Red", 1, "n6", [("c1", 2000), ("b1", 2180)]),                        # the same at Beta, but
+    ("v19", "Red", 1, "ADDED-n7", [("b1", "departure", 5800), ("a1", 5950)]),     # parked: v20 passes it
+    ("v20", "Red", 1, "n8", [("d1", 2400), ("b1", 2580)]),                        # new trip_id at Beta,
+    ("v20", "Red", 1, "ADDED-n9", [("b1", "departure", 2620), ("a1", 2700)]),     # then departs on it
 ]
 
 DAYS = {
@@ -72,13 +84,19 @@ DAYS = {
     date(2026, 11, 26): (True, [
         ("v1", "Red", 0, "t1", [("a1", 0), ("b0", 120), ("c0", 300)]),
         ("v2", "Red", 0, "t2", [("a1", 900), ("b0", 1020), ("c0", 1200)]),
+        ("v27", "Red", 0, "t11", [("b0", 2000), ("c0", 2180)]),                    # starts at Beta
     ]),
     date(2026, 11, 30): (True, MAIN),
     date(2026, 12, 1): (True, [
         ("v1", "Red", 0, "t1", [("a1", 0), ("b0", 130), ("c0", 310)]),
         ("v2", "Red", 0, "t2", [("a1", 540), ("b0", 660), ("c0", 850)]),
+        ("v26", "Red", 0, "t10", [("b0", 2000), ("d0", 2190)]),                    # starts one station out
         ("v8", "Green-X", 0, "x1", [("g0", 100), ("h0", 400)]),
         ("v10", "Green-X", 0, "x3", [("g0", 700), ("h0", 1000)]),
+        ("v21", "Red", 1, "n21", [("c1", 0), ("b1", 180), ("a1", 300)]),
+        ("v23", "Red", 1, "n23", [("d1", 1200), ("b1", 1400), ("a1", 1530)]),
+        ("v24", "Red", 1, "n24", [("b1", 2000), ("a1", 2300)]),                    # trip starts at Beta,
+        ("v25", "Red", 1, "n25", [("b1", 2600), ("a1", 2860)]),                    # held there
     ]),
     date(2026, 12, 2): (False, [
         ("v1", "Red", 0, "t1", [("a1", 0), ("b0", 100)]),
@@ -93,19 +111,27 @@ CALENDAR_A = """
     """
 
 
+def is_departure(stop):
+    return len(stop) == 3 and stop[1] == "departure"
+
+
 def _silver_rows(day, trips):
     t0, rows, seq = at_8(day), [], 0
     for vehicle, route, direction, trip, stops in trips:
         for i, stop in enumerate(stops):
             seq += 1
+            event_type, inferred = "arrival", False
             if len(stop) == 4:
                 stop_id, prev_s, event_s, _ = stop
                 inferred = True
+            elif is_departure(stop):
+                stop_id, event_type, event_s = stop
+                prev_s = event_s - 10
             else:
-                (stop_id, event_s), inferred = stop, False
+                stop_id, event_s = stop
                 prev_s = event_s - 10
             rows.append({
-                "service_date": day, "event_type": "arrival", "vehicle_id": vehicle,
+                "service_date": day, "event_type": event_type, "vehicle_id": vehicle,
                 "route_id": route, "direction_id": direction, "trip_id": trip,
                 "stop_id": stop_id, "stop_sequence": i + 1, "visit_index": 0,
                 "event_time": t0 + timedelta(seconds=event_s),
@@ -113,10 +139,6 @@ def _silver_rows(day, trips):
                 "received_at": t0 + timedelta(seconds=event_s + 1),
                 "conn": "aaaaaaaa", "seq": seq,
             })
-    # A departure, which gold must ignore.
-    first = rows[0]
-    rows.append(dict(first, event_type="departure", seq=seq + 1,
-                     event_time=first["event_time"] + timedelta(seconds=30)))
     return rows
 
 
@@ -161,15 +183,17 @@ def _env(**values):
                 os.environ[k] = v
 
 
-def run_dbt(data, gold, *args):
-    """dbt build over data, writing gold to gold/. Returns the dbtRunnerResult."""
+def run_dbt(data, gold, *args, extra_vars=None):
+    """dbt build over data, writing gold to gold/, with extra_vars added to
+    --vars. Returns the dbtRunnerResult."""
     from dbt.cli.main import dbtRunner
 
     gold.mkdir(parents=True, exist_ok=True)
+    dbt_vars = {"data_dir": str(data), "routes": ROUTES, **(extra_vars or {})}
     with _env(GOLD_DUCKDB=str(gold / "gold.duckdb"), GOLD_DIR=str(gold), DO_NOT_TRACK="1"):
         return dbtRunner().invoke([
             "build", "--project-dir", str(GOLD_PROJECT), "--profiles-dir", str(GOLD_PROJECT),
             "--target-path", str(gold / "target"), "--log-path", str(gold / "logs"),
-            "--vars", json.dumps({"data_dir": str(data), "routes": ROUTES}),
+            "--vars", json.dumps(dbt_vars),
             "--exclude", "tag:hand_checked", "--quiet", *args,
         ])

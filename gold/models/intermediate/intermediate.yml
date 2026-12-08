@@ -49,3 +49,24 @@ models:
       - unique_combination:
           arguments:
             columns: [snapshot_id, route_id, direction_id, from_station, to_station]
+
+  - name: int_segment_pairs
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [service_date, vehicle_id, trip_id, from_stop_id, from_visit_index]
+    columns:
+      - name: same_trip
+        data_tests: [not_null]
+      - name: linked_by_departure
+        data_tests: [not_null]
+      - name: coupled_duplicate
+        data_tests: [not_null]
+      - name: from_pattern_origin
+        data_tests: [not_null]
+      - name: from_trip_start
+        data_tests: [not_null]
+      - name: implausible_duration
+        data_tests: [not_null]
+      - name: in_pool
+        data_tests: [not_null]

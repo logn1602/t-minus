@@ -125,7 +125,7 @@ models:
         data_tests: [not_null]
 
   - name: segment_travel_times
-    description: Arrival to arrival between consecutive pattern stations on one vehicle's trip (ADR 0003).
+    description: Arrival to arrival between consecutive pattern stations on one vehicle, same trip or linked by a departure (ADR 0003).
     data_tests:
       - unique_combination:
           arguments:
@@ -137,8 +137,20 @@ models:
         data_tests: [not_null]
       - name: to_station
         data_tests: [not_null]
+      - name: to_trip_id
+        data_tests: [not_null]
+      - name: linked_by_departure
+        data_tests: [not_null]
       - name: travel_s
-        data_tests: [not_null, positive]
+        data_tests:
+          - not_null
+          - positive
+          - between:
+              arguments:
+                min_value: 0
+                max_value: "{{ var('max_segment_s') }}"
+              config:
+                where: "not implausible_duration"
       - name: hour_of_week
         data_tests:
           - not_null
@@ -148,10 +160,51 @@ models:
                 max_value: 167
       - name: coupled_duplicate
         data_tests: [not_null]
+      - name: from_pattern_origin
+        data_tests: [not_null]
       - name: from_trip_start
         data_tests: [not_null]
+      - name: start_hold_status
+        description: The trip_start_holds status of the pair for a trip start away from a pattern origin, or no_pool_starts. Null on other segments.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [held, normal, too_few_starts, too_few_mid_trip, no_pool_starts]
+          - not_null:
+              config:
+                where: "from_trip_start and not from_pattern_origin"
+      - name: from_holding_point
+        data_tests: [not_null]
+      - name: implausible_duration
+        data_tests: [not_null]
+      - name: overtaken_by
+        description: Runs of the same pair by other vehicles inside an implausible segment. Null on other segments.
+        data_tests:
+          - not_null:
+              config:
+                where: "implausible_duration"
       - name: in_baseline
         data_tests: [not_null]
+
+  - name: trip_start_holds
+    description: The hold check for trip starts away from a pattern origin, one row per station pair with such starts in the pool (ADR 0003).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [route_id, direction_id, from_station, to_station]
+    columns:
+      - name: n_starts
+        data_tests: [not_null, positive]
+      - name: n_starts_matched
+        data_tests: [not_null]
+      - name: n_mid
+        data_tests: [not_null]
+      - name: status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [held, normal, too_few_starts, too_few_mid_trip]
 
   - name: baseline_station_headways
     description: Headways per station, route, direction, branch and hour of week, from in_baseline headways (ADR 0003).

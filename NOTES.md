@@ -2,6 +2,89 @@
 
 Running log of what was tried, what broke, and why. Newest first.
 
+## 2026-12-07: trip starts, trip id changes and long segments in gold
+
+Branch `gold-trip-starts` makes the two gold changes the 12-03 entry recommends, and adds a hold rule for trip starts and an upper bound on a segment's duration. Gold only: silver and ingest are unchanged, so the VM is not affected. All numbers are from the 11-28 to 12-02 build.
+
+**What changed** (ADR 0003, decisions 6 to 8, revised today):
+- `int_segment_pairs` (new view): each pair of a vehicle's consecutive arrivals on one route and direction at stations adjacent on a selected pattern, on the same trip or not, with the flags below.
+- `segment_travel_times` keeps the pairs on one trip and the pairs `linked_by_departure`: the trip_id changes and silver has a departure from the from station between the two arrivals. New columns: `to_trip_id`, `linked_by_departure`, `from_pattern_origin`, `start_hold_status`, `from_holding_point`, `implausible_duration` and `overtaken_by`. `from_trip_start` keeps its meaning.
+- `in_baseline` leaves out `coupled_duplicate`, `from_pattern_origin`, `from_holding_point` and `implausible_duration`. It used to leave out `coupled_duplicate` and `from_trip_start`.
+- `trip_start_holds` (new mart): the hold check, one row per station pair with trip starts away from a pattern origin.
+- `baseline_segment_travel_times` has `n_linked` and `n_trip_start`. `gold_quality` has `pairs_linked_by_departure`, a count for each new flag, and `held_pairs`.
+- `scripts/trip_change_check.py` reruns the 12-03 analysis and the two threshold checks below: `python -m scripts.trip_change_check > report.md`, about 25 s, most of it the bronze replay. It rebuilds the old segment rules in its own SQL, so its numbers for the 12-03 entry don't move with gold.
+
+### Holds, compared per station pair
+
+The 12-03 entry found holding points by comparing the p90 of trip starts with the *median* of the same segment's mid-trip runs (+39 to +185 s). That counts the segment's normal tail as hold. Compared like for like on each station pair:
+- A run's excess is its travel_s minus the median of the pair's mid-trip runs in the same hour of week. Starts happen at other hours than most mid-trip runs.
+- The check is the p90 of the starts' excess minus the p90 of the mid-trip runs' excess.
+
+The seven highest of the 28 pairs with at least 20 hour-matched starts and 20 mid-trip runs:
+
+| from | to | line | hour-matched starts (same trip) | start excess p90, s | mid-trip excess p90, s | difference, s (same-trip starts) | raw p90 difference, s | noise p99, s |
+|---|---|---|---|---|---|---|---|---|
+| Lechmere | Science Park/West End | Green-E westbound | 21 (21) | +89 | +24 | +65 (+65) | +64.7 | +133 |
+| Park Street | Boylston | Green-C westbound | 286 (266) | +117.5 | +52.8 | +64.7 (+52.5) | -0.5 | +41.2 |
+| Park Street | Boylston | Green-B westbound | 282 (260) | +118.9 | +68.5 | +50.4 (+74.6) | +11.6 | +33.5 |
+| Quincy Adams | Quincy Center | Red northbound | 143 (142) | +53.8 | +18 | +35.8 (+30.9) | +30.9 | +9.1 |
+| Woodland | Waban | Green-D eastbound | 261 (253) | +43 | +11.4 | +31.6 (+33.2) | +15.4 | +4.1 |
+| Kenmore | Hynes Convention Center | Green-B eastbound | 99 (99) | +167 | +141.5 | +25.5 (+25.5) | +9.8 | +60.9 |
+| Lechmere | Science Park/West End | Green-D westbound | 210 (208) | +35.1 | +10.8 | +24.3 (+23.6) | +17.1 | +12.8 |
+
+- **Park Street is a holding point on Green-B and C westbound.** Raw p90 against raw p90 hides it (+11.6 and -0.5 s), because mid-trip runs from Park Street to Boylston have a long tail of their own.
+- **Kenmore (Green-B eastbound) and Lechmere (Green-D) are not.** Mid-trip runs from Kenmore to Hynes have a long tail too (+141.5 s against the starts' +167 s), and the Green-D starts at Lechmere are 24 s over their mid-trip runs. The 12-03 entry called both holding points.
+- **Threshold.** Held pairs come out at +50.4 s or more and the others at +35.8 s or less; with same-trip starts only, +52.5 and +33.2 s. So `hold_excess_s` is 40 s, and `hold_min_starts` and `hold_min_mid` are 20.
+- **Noise.** The noise column is the same difference when the starts are drawn from the pair's own mid-trip runs: 1,000 draws of as many runs as the pair has hour-matched starts. Both Park Street pairs are well outside it. Lechmere on Green-E is inside it (+65 against +133 s, on 21 starts). The rule holds it, but on very few starts.
+
+Held: 3 pairs and 720 starts in the pool, 675 of them on one trip. `from_holding_point` marks 722 segments (2 more are coupled duplicates). All are out of the baseline.
+
+The rest stay in the baseline. `segments_start_unchecked` counts the starts the check can't decide: 2,457, of which 38 are coupled duplicates and the other 2,419 are in the baseline.
+- 154 pairs with fewer than 20 hour-matched starts, 686 starts in the pool. Against the pair's mid-trip median over all hours they look like running segments: excess p50 +1 s, p90 +36.5 s, 19 over +120 s and 5 over +300 s (Government Center to State on Blue twice, Newton Centre to Chestnut Hill on Green-D twice, Fields Corner to Savin Hill on Red).
+- 3 pairs with no mid-trip runs at all, 1,733 starts: Ball Square to Magoun Square, Englewood Avenue to Dean Road and South Street to Chestnut Hill Avenue, always the first segment of a trip. They have a baseline now, which is why the start rule goes by pattern.
+- 6 coupled duplicates whose pair has no start in the pool (`no_pool_starts`).
+
+### Duration bound: 3,600 s
+
+- Segments on one trip never take more than 2,478 s. Away from a pattern origin, the longest segment under an hour takes 2,015 s and the shortest over it 25,350 s.
+- So `max_segment_s` at 3,600 s sits in an empty stretch, 1.8 times the longest delay below it.
+- Overtaking check on every segment over the bound: another vehicle, not a coupled duplicate, runs the same pair that day, arriving at the from station later and at the to station earlier. All 12 are overtaken, 1 to 46 times, so the trains were parked. All 12 are linked: 11 from Riverside to Woodland (an origin, out of the baseline anyway) and G-10010 from Museum of Fine Arts to Northeastern on 12-01 (25,350 s, overtaken 46 times).
+- None of the 12 segments away from an origin from 1,200 to 3,600 s is overtaken. That only means something if another train ran the pair meanwhile, so the script also counts the runs that started during each one.
+  - In 6, another train started the pair behind it and didn't pass it, so the line was held up: 3 trains from Hynes to Kenmore on Green-C and D on 12-02 around 07:45 (a Green-B train took 1,437 s there at the same time), 2 from South Station to Broadway just after midnight at the end of 12-01, and Harvard to Central on 11-30 (1,366 s).
+  - In the other 6, no other train ran the pair meanwhile, so the check says nothing: the Green-B train at Hynes, Maverick to Airport (Blue, Saturday 18:25), Mattapan both ways late on 11-28, JFK/UMass to North Quincy (Red, Sunday 07:43) and Government Center to State (Blue, 12-02).
+  - That last one is not a delay. B-548CF5E5 leaves Bowdoin at 04:51 and waits at Government Center from 04:52 to 05:25, before the first trip of the day. Its first arrival on the trip is at Government Center, one station from the origin, so it is a trip start the hold check can't decide (7 starts). Its 2,015 s to State is in the baseline, the only sample of the Wednesday 04:00 cell.
+
+### Build and checks
+
+`dbt build --project-dir gold --profiles-dir gold`: 3.1 s, 9 Parquet marts, 13 views and 126 tests (10 hand-checked), all pass. A second build gives byte-identical Parquet for all 9 marts.
+
+| | main (12-03) | now |
+|---|---|---|
+| segments | 180,324 | 182,375 |
+| linked by a departure | | 2,051 |
+| from a pattern origin | | 6,908 |
+| trip starts | 12,721 | 13,974 |
+| from a holding point | | 722 |
+| implausible (all overtaken) | | 12 |
+| baseline samples | 167,549 | 174,634 |
+| baseline cells | 26,226 | 26,738 |
+| segments with a baseline | 264 | 266 |
+
+Built one change at a time: the pattern rule adds 6,584 samples and drops 3, the link adds 1,225, the bound drops 1 (G-10010; the 11 from Riverside were out already) and the hold rule drops 720. 167,549 + 6,584 - 3 + 1,225 - 1 - 720 = 174,634.
+
+Checks:
+- Baseline samples equal the `in_baseline` rows. No `in_baseline` row is a pattern origin, a holding point, a coupled duplicate or implausible.
+- `trip_start_holds` equals the script's hold check on all 185 pairs: counts, difference and status.
+- `held_pairs` equals the held rows of `trip_start_holds` on every day.
+- `gold_quality_adds_up` checks `pairs_same_trip + pairs_linked_by_departure = segments + pairs_not_adjacent`.
+- Two new hand-checked cases on 11-30: R-548CDFBC linked from Shawmut to Ashmont (143 s), and G-10028 starting its trip at Park Street, 167 s to Boylston with 97 s of waiting, held and out of the baseline.
+- The script reproduces every number of the 12-03 entry. Two sentences there had a number wrong, both corrected in place: "It adds 6,581 baseline samples" is the net (the pattern rule adds 6,584 and loses 3), and a departure of any trip adds 835 pairs over the to-arrival rule, not 798 (the 37 with a third trip_id were left out).
+
+**Open.**
+- The thresholds rest on 5 days, each a different weekday, and the gap is narrow: 40 s is 4 s above Quincy Adams. Check `hold_excess_s` and both minimums again with 3 weeks of data or more.
+- The held set is recomputed on every build. More days can change it, and the Park Street hand-checked case with it.
+- A trip start the hold check can't decide is bounded only by `max_segment_s`, so a train parked one station from an origin before its first trip gets into the baseline (B-548CF5E5 above). A bound per pair, against the pair's mid-trip median, would catch it. Not done: it needs its own threshold check.
+
 ## 2026-12-03: ADDED trips, trip id changes and trip-start segments
 
 A read-only check, with no code changes. The question is whether gold should link segments across a trip_id change and decide trip starts by pattern.
@@ -116,14 +199,14 @@ Of the 26,223 cells in both baselines, 447 move their p50 by more than 10 s, nea
 ### Recommendation
 
 **Pattern-based from_trip_start: do it.** Exclude segments whose from station is the first station of a selected pattern instead of the first arrival of a trip.
-- It adds 6,581 baseline samples (3.9%) and three segments that have no baseline today.
+- It adds 6,584 baseline samples (3.9%) and three segments that have no baseline today. (Corrected on 2026-12-07: this said 6,581, which is the net.)
 - It loses 3 samples.
 - Away from the holding points, the samples it adds look like running segments.
 - The cost is known: trip starts at Park Street (Green-B and C westbound), Kenmore (Green-B eastbound) and Lechmere bring their holds in. That moves 5 robust cells by more than 30 s.
 - Keep `from_trip_start` as a column next to the new flag, so those starts can still be filtered.
 
 **Departure link: worth doing, but link on whether a departure exists, not on its trip_id.**
-- Requiring the departure to carry the to-arrival's trip_id recovers 1,216 of the 2,358 pairs. A departure of any trip recovers 2,051, and the 798 extra pairs are as clean as the rest.
+- Requiring the departure to carry the to-arrival's trip_id recovers 1,216 of the 2,358 pairs. A departure of any trip recovers 2,051, and the 835 extra pairs are as clean as the rest. (Corrected on 2026-12-07: this said 798, which leaves out the 37 with a third trip_id.)
 - It uses the departure only as evidence that silver saw continuous movement, never its time, so gold still measures arrivals only.
 - The gain is small, 1,225 baseline samples (0.7%), and comes with a heavier tail and the odd parked vehicle. So mark linked segments (`linked_by` = same_trip or departure) and do it after the start rule.
 - Pairs with no departure stay out: the 229 chain breaks look clean too, but there's no evidence of continuity.
