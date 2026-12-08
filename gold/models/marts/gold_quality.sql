@@ -89,6 +89,8 @@ segments as (
         count(*) filter (where coupled_duplicate) as segments_coupled_duplicate,
         count(*) filter (where from_pattern_origin) as segments_from_pattern_origin,
         count(*) filter (where from_trip_start) as segments_from_trip_start,
+        count(*) filter (where implausible_duration) as segments_implausible_duration,
+        count(*) filter (where overtaken_by > 0) as segments_implausible_overtaken,
         count(*) filter (where in_baseline) as segments_in_baseline
     from {{ ref('segment_travel_times') }}
     group by service_date
@@ -124,6 +126,8 @@ select
     coalesce(s.segments_coupled_duplicate, 0) as segments_coupled_duplicate,
     coalesce(s.segments_from_pattern_origin, 0) as segments_from_pattern_origin,
     coalesce(s.segments_from_trip_start, 0) as segments_from_trip_start,
+    coalesce(s.segments_implausible_duration, 0) as segments_implausible_duration,
+    coalesce(s.segments_implausible_overtaken, 0) as segments_implausible_overtaken,
     coalesce(s.segments_in_baseline, 0) as segments_in_baseline
 from days as d
 left join arrivals as a on a.service_date = d.service_date

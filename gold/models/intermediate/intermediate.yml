@@ -66,5 +66,7 @@ models:
         data_tests: [not_null]
       - name: from_trip_start
         data_tests: [not_null]
+      - name: implausible_duration
+        data_tests: [not_null]
       - name: in_pool
         data_tests: [not_null]

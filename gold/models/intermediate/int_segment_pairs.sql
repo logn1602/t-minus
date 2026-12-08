@@ -19,6 +19,9 @@
 --
 -- from_trip_start: the from arrival is the first of its trip.
 --
+-- implausible_duration: travel_s is over max_segment_s, too long for a run
+-- between two adjacent stations.
+--
 -- in_pool: the day is in the baseline, the route has no modified service that
 -- day, and the pair is not a coupled duplicate.
 with steps as (
@@ -82,6 +85,7 @@ select
     c.vehicle_id is not null as coupled_duplicate,
     o.station is not null as from_pattern_origin,
     not s.prev_same_trip as from_trip_start,
+    epoch(s.next_arrival_time) - epoch(s.arrival_time) > {{ var('max_segment_s') }} as implausible_duration,
     s.inferred or s.next_inferred as inferred_any,
     greatest(s.window_s, s.next_window_s) as max_window_s,
     d.in_baseline

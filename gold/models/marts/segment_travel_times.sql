@@ -28,43 +28,84 @@
 -- that turns trains around in place, or in the middle of a line. Those look
 -- like running segments, so they stay in the baseline.
 --
+-- implausible_duration: travel_s is over max_segment_s (3600 s), too long for
+-- a run between two adjacent stations, so the train was parked in between.
+-- overtaken_by checks that on every flagged segment: how many runs of the
+-- same station pair by other vehicles that day arrived at the from station
+-- later and at the to station earlier (coupled duplicates left out, so a
+-- coupled train counts once). A flagged segment nobody overtook may be a real
+-- delay; gold_quality counts both. overtaken_by is null on segments that are
+-- not flagged. The baseline leaves flagged segments out.
+--
 -- in_baseline (decision 7): the day is in the baseline, the route has no
--- modified service that day, and the segment is neither coupled_duplicate
--- nor from_pattern_origin.
+-- modified service that day, and the segment is not coupled_duplicate,
+-- from_pattern_origin or implausible_duration.
 with pairs as (
     select * from {{ ref('int_segment_pairs') }}
     where same_trip or linked_by_departure
+),
+
+overtaken as (
+    select
+        f.service_date,
+        f.vehicle_id,
+        f.trip_id,
+        f.from_stop_id,
+        f.from_visit_index,
+        count(o.vehicle_id) as overtaken_by
+    from pairs as f
+    left join pairs as o
+        on o.service_date = f.service_date
+        and o.route_id = f.route_id
+        and o.direction_id = f.direction_id
+        and o.from_station = f.from_station
+        and o.to_station = f.to_station
+        and o.vehicle_id <> f.vehicle_id
+        and not o.coupled_duplicate
+        and o.from_arrival_time > f.from_arrival_time
+        and o.to_arrival_time < f.to_arrival_time
+    where f.implausible_duration
+    group by all
 )
 
 select
-    service_date,
-    snapshot_id,
-    route_id,
-    direction_id,
-    branch,
-    from_station,
-    from_station_name,
-    to_station,
-    to_station_name,
-    vehicle_id,
-    trip_id,
-    to_trip_id,
-    from_stop_id,
-    from_visit_index,
-    to_stop_id,
-    to_visit_index,
-    from_arrival_time,
-    to_arrival_time,
-    from_arrival_estimate,
-    to_arrival_estimate,
-    travel_s,
-    hour_of_week,
-    linked_by_departure,
-    coupled_duplicate,
-    from_pattern_origin,
-    from_trip_start,
-    inferred_any,
-    max_window_s,
-    in_pool and not from_pattern_origin as in_baseline
-from pairs
-order by service_date, route_id, direction_id, from_station, to_station, from_arrival_time, vehicle_id
+    p.service_date,
+    p.snapshot_id,
+    p.route_id,
+    p.direction_id,
+    p.branch,
+    p.from_station,
+    p.from_station_name,
+    p.to_station,
+    p.to_station_name,
+    p.vehicle_id,
+    p.trip_id,
+    p.to_trip_id,
+    p.from_stop_id,
+    p.from_visit_index,
+    p.to_stop_id,
+    p.to_visit_index,
+    p.from_arrival_time,
+    p.to_arrival_time,
+    p.from_arrival_estimate,
+    p.to_arrival_estimate,
+    p.travel_s,
+    p.hour_of_week,
+    p.linked_by_departure,
+    p.coupled_duplicate,
+    p.from_pattern_origin,
+    p.from_trip_start,
+    p.implausible_duration,
+    o.overtaken_by,
+    p.inferred_any,
+    p.max_window_s,
+    p.in_pool and not p.from_pattern_origin and not p.implausible_duration as in_baseline
+from pairs as p
+left join overtaken as o
+    on o.service_date = p.service_date
+    and o.vehicle_id = p.vehicle_id
+    and o.trip_id = p.trip_id
+    and o.from_stop_id = p.from_stop_id
+    and o.from_visit_index = p.from_visit_index
+order by p.service_date, p.route_id, p.direction_id, p.from_station, p.to_station,
+    p.from_arrival_time, p.vehicle_id

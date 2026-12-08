@@ -142,7 +142,15 @@ models:
       - name: linked_by_departure
         data_tests: [not_null]
       - name: travel_s
-        data_tests: [not_null, positive]
+        data_tests:
+          - not_null
+          - positive
+          - between:
+              arguments:
+                min_value: 0
+                max_value: "{{ var('max_segment_s') }}"
+              config:
+                where: "not implausible_duration"
       - name: hour_of_week
         data_tests:
           - not_null
@@ -156,6 +164,14 @@ models:
         data_tests: [not_null]
       - name: from_trip_start
         data_tests: [not_null]
+      - name: implausible_duration
+        data_tests: [not_null]
+      - name: overtaken_by
+        description: Runs of the same pair by other vehicles inside an implausible segment. Null on other segments.
+        data_tests:
+          - not_null:
+              config:
+                where: "implausible_duration"
       - name: in_baseline
         data_tests: [not_null]
 

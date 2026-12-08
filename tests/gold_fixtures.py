@@ -64,6 +64,8 @@ MAIN = [
     ("v16", "Green-X", 0, "x7", [("g0", 1905)]),                                  # coupled, nothing to check
     ("v17", "Green-X", 0, "x8", [("g0", 2500)]),                                  # new trip_id at the
     ("v17", "Green-X", 0, "x9", [("h0", 2800)]),                                  # next station
+    ("v19", "Red", 1, "n6", [("c1", 2000), ("b1", 2180)]),                        # the same at Beta, but
+    ("v19", "Red", 1, "ADDED-n7", [("b1", "departure", 5800), ("a1", 5950)]),     # parked: v20 passes it
     ("v20", "Red", 1, "n8", [("d1", 2400), ("b1", 2580)]),                        # new trip_id at Beta,
     ("v20", "Red", 1, "ADDED-n9", [("b1", "departure", 2620), ("a1", 2700)]),     # then departs on it
 ]

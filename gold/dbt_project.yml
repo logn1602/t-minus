@@ -23,6 +23,9 @@ vars:
   # Two arrivals of different vehicles this close at one station, route,
   # direction and branch are one train reported twice (ADR 0003).
   coupled_s: 10
+  # A segment longer than this is implausible as a run between two adjacent
+  # stations: the train was parked (ADR 0003, decision 6).
+  max_segment_s: 3600
   # Routes gold expects (accepted_values tests). Tests pass their own.
   routes: [Red, Orange, Blue, Green-B, Green-C, Green-D, Green-E, Mattapan]
 
