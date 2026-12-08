@@ -78,6 +78,7 @@ segments as (
         service_date,
         count(*) as segments,
         count(*) filter (where coupled_duplicate) as segments_coupled_duplicate,
+        count(*) filter (where from_pattern_origin) as segments_from_pattern_origin,
         count(*) filter (where from_trip_start) as segments_from_trip_start,
         count(*) filter (where in_baseline) as segments_in_baseline
     from {{ ref('segment_travel_times') }}
@@ -110,6 +111,7 @@ select
     coalesce(p.pairs_trip_changed_adjacent, 0) as pairs_trip_changed_adjacent,
     coalesce(s.segments, 0) as segments,
     coalesce(s.segments_coupled_duplicate, 0) as segments_coupled_duplicate,
+    coalesce(s.segments_from_pattern_origin, 0) as segments_from_pattern_origin,
     coalesce(s.segments_from_trip_start, 0) as segments_from_trip_start,
     coalesce(s.segments_in_baseline, 0) as segments_in_baseline
 from days as d

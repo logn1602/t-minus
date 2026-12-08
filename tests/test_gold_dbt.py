@@ -241,6 +241,20 @@ def test_segments_from_the_first_arrival_of_a_trip_are_marked(built):
     assert not starts[("v1", "place-b")] and not starts[("v3", "place-b")]
 
 
+def test_only_segments_from_a_pattern_origin_leave_the_baseline_as_starts(built):
+    segs = {(r["service_date"], r["vehicle_id"], r["from_station"]): r
+            for r in rows(built, "segment_travel_times")}
+    flags = ("from_trip_start", "from_pattern_origin", "in_baseline")
+    # Alpha and Gee are the first stations of their patterns
+    assert tuple(segs[(D30, "v1", "place-a")][f] for f in flags) == (True, True, False)
+    assert tuple(segs[(D30, "v8", "place-g")][f] for f in flags) == (True, True, False)
+    assert tuple(segs[(D30, "v1", "place-b")][f] for f in flags) == (False, False, True)
+    # v26 starts its trip at Beta, one station out: a running segment
+    assert tuple(segs[(D01, "v26", "place-b")][f] for f in flags) == (True, False, True)
+    assert not any(r["from_pattern_origin"] for r in segs.values()
+                   if r["from_station"] not in ("place-a", "place-g"))
+
+
 
 # baselines and gold_quality
 
@@ -267,16 +281,20 @@ def test_station_headway_baseline_leaves_out_holidays_modified_routes_and_spans(
     assert (a["first_date"], a["last_date"], a["parent_station_name"]) == (D24, D01, "Alpha")
 
 
-def test_segment_baseline_leaves_out_trip_starts_and_coupled_duplicates(built):
+def test_segment_baseline_leaves_out_origins_and_coupled_duplicates(built):
     cells = {(r["route_id"], r["from_station"], r["to_station"], r["hour_of_week"]): r
              for r in rows(built, "baseline_segment_travel_times")}
     assert {k: (r["n"], r["n_days"], r["p50"], r["mean"]) for k, r in cells.items()} == {
         ("Red", "place-b", "place-c", 8): (2, 1, 180, 180),
         ("Red", "place-b", "place-d", 8): (2, 1, 180, 180),
         ("Red", "place-b", "place-c", 32): (4, 2, 180, 182.5),
+        ("Red", "place-b", "place-d", 32): (1, 1, 190, 190),   # v26's trip start
     }
     c = cells[("Red", "place-b", "place-c", 8)]
     assert (c["from_station_name"], c["to_station_name"], c["n_inferred"]) == ("Beta", "Gamma", 1)
+    assert {k: r["n_trip_start"] for k, r in cells.items() if r["n_trip_start"]} == {
+        ("Red", "place-b", "place-d", 32): 1,
+    }
 
 
 def test_gold_quality_counts_every_cause(built):
@@ -292,8 +310,8 @@ def test_gold_quality_counts_every_cause(built):
         "coupled_dropped": 6, "coupled_not_persistent": 2,
         "headways": 17, "headways_spans_excluded": 5, "headways_in_baseline": 12,
         "pairs_same_trip": 18, "pairs_not_adjacent": 2, "pairs_trip_changed_adjacent": 1,
-        "segments": 16, "segments_coupled_duplicate": 3, "segments_from_trip_start": 12,
-        "segments_in_baseline": 4,
+        "segments": 16, "segments_coupled_duplicate": 3, "segments_from_pattern_origin": 12,
+        "segments_from_trip_start": 12, "segments_in_baseline": 4,
     }
     assert [(q[d]["headways"], q[d]["headways_in_baseline"]) for d in (D24, D26, D01, D02)] == [
         (3, 3), (3, 0), (5, 3), (0, 0),   # holiday: none; 12-01: Red only

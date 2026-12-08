@@ -45,7 +45,7 @@ def test_old_segments_follow_gold_before_the_branch(built):
                    count(*) filter (where in_baseline) from old_segments group by 1 order by 1""").fetchall()
     assert got == [
         (date(2026, 11, 24), 4, 2, 2), (date(2026, 11, 26), 4, 2, 0),   # holiday
-        (D30, 16, 12, 4), (date(2026, 12, 1), 6, 4, 2),                 # Green-X modified on 12-01
+        (D30, 16, 12, 4), (date(2026, 12, 1), 7, 5, 2),                 # Green-X modified on 12-01
     ]
 
 
@@ -66,22 +66,25 @@ def test_a_trip_change_break_between_the_two_arrivals_is_named(built):
 
 def test_trip_starts_are_split_by_pattern_origin(built):
     s = tcc.trip_starts(con(built))
-    # every fixture trip starts at Alpha or Gee; v9, v11 and v14 are coupled duplicates
-    assert s["starts"] == {True: (20, 0, 3)}
+    # (n, ADDED, coupled): v9, v11 and v14 are coupled duplicates at Gee;
+    # v26 starts at Beta on 12-01, one station out
+    assert s["starts"] == {True: (20, 0, 3), False: (1, 0, 0)}
+    # Beta to Delta's mid-trip runs (v3 and v4 on 11-30) have a median of 180 s; v26 took 190
+    assert s["excess"] == {False: (1, 1, 10.0, 10.0, 0, 0)}
     assert s["origin_not_start"] == [] and s["no_mid"] == [] and s["holding"] == []
 
 
 def test_both_changes_compare_the_baseline_samples(built):
     b = tcc.both_changes(con(built))
-    # the fixture's baseline samples are all mid-trip: neither rule changes them
-    assert b["sizes"] == {"now": (8, 3, 2), "pattern": (8, 3, 2), "both": (8, 3, 2)}
+    # the pattern rule brings in v26's start; nothing in the fixture is linked yet
+    assert b["sizes"] == {"now": (8, 3, 2), "pattern": (9, 4, 2), "both": (9, 4, 2)}
     assert (b["lost"], b["shared"], b["moved_10"]) == (0, 3, 0)
 
 
 def test_added_share_counts_arrivals_on_complete_days(built):
     data, _ = built
     a = tcc.added_share(con(built), data / "silver" / "stop_events_quality")
-    assert (a["arrivals"], a["added"], a["lines"]) == (59, 0, [])   # 6 + 6 + 37 + 10
+    assert (a["arrivals"], a["added"], a["lines"]) == (61, 0, [])   # 6 + 6 + 37 + 12
 
 
 def test_the_report_renders_every_section(built):

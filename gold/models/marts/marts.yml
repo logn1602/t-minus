@@ -148,6 +148,8 @@ models:
                 max_value: 167
       - name: coupled_duplicate
         data_tests: [not_null]
+      - name: from_pattern_origin
+        data_tests: [not_null]
       - name: from_trip_start
         data_tests: [not_null]
       - name: in_baseline
