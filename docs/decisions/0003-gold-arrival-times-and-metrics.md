@@ -161,7 +161,7 @@ Generic tests cover:
 - positive headway, travel time, `n` and p50
 - hour of week within 0 to 167
 
-The singular tests in `gold/tests/hand_checked/` compare 8 cases worked out by hand from silver. pytest builds the models on a hand-written fixture (`tests/gold_fixtures.py`).
+The singular tests in `gold/tests/hand_checked/` compare 10 cases worked out by hand from silver. pytest builds the models on a hand-written fixture (`tests/gold_fixtures.py`).
 
 Run from the repository root:
 
