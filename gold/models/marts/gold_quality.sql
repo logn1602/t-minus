@@ -7,8 +7,10 @@
 --   arrivals = headway_arrivals + arrivals_repeat + arrivals_trunk_only
 --              + arrivals_conflict + arrivals_off_pattern + arrivals_off_branch
 --   headway_arrivals = headway_groups + coupled_dropped + headways
---   pairs_same_trip = segments + pairs_not_adjacent
--- and tests/gold_quality_adds_up.sql checks that they do.
+--   pairs_same_trip + pairs_linked_by_departure = segments + pairs_not_adjacent
+-- and tests/gold_quality_adds_up.sql checks that they do. Linked pairs are
+-- the trip-changed adjacent pairs with a departure between the two arrivals,
+-- so pairs_linked_by_departure <= pairs_trip_changed_adjacent.
 with days as (
     select service_date, complete, snapshot_id, baseline_status, modified_routes
     from {{ ref('service_days') }}
@@ -73,10 +75,17 @@ pairs as (
     group by v.service_date
 ),
 
+linked as (
+    select service_date, count(*) filter (where linked_by_departure) as pairs_linked_by_departure
+    from {{ ref('int_segment_pairs') }}
+    group by service_date
+),
+
 segments as (
     select
         service_date,
         count(*) as segments,
+        count(*) filter (where linked_by_departure) as segments_linked_by_departure,
         count(*) filter (where coupled_duplicate) as segments_coupled_duplicate,
         count(*) filter (where from_pattern_origin) as segments_from_pattern_origin,
         count(*) filter (where from_trip_start) as segments_from_trip_start,
@@ -109,7 +118,9 @@ select
     coalesce(p.pairs_same_trip, 0) as pairs_same_trip,
     coalesce(p.pairs_not_adjacent, 0) as pairs_not_adjacent,
     coalesce(p.pairs_trip_changed_adjacent, 0) as pairs_trip_changed_adjacent,
+    coalesce(l.pairs_linked_by_departure, 0) as pairs_linked_by_departure,
     coalesce(s.segments, 0) as segments,
+    coalesce(s.segments_linked_by_departure, 0) as segments_linked_by_departure,
     coalesce(s.segments_coupled_duplicate, 0) as segments_coupled_duplicate,
     coalesce(s.segments_from_pattern_origin, 0) as segments_from_pattern_origin,
     coalesce(s.segments_from_trip_start, 0) as segments_from_trip_start,
@@ -120,5 +131,6 @@ left join headway_arrivals as ha on ha.service_date = d.service_date
 left join coupled as c on c.service_date = d.service_date
 left join headways as h on h.service_date = d.service_date
 left join pairs as p on p.service_date = d.service_date
+left join linked as l on l.service_date = d.service_date
 left join segments as s on s.service_date = d.service_date
 order by d.service_date

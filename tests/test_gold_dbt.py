@@ -11,7 +11,7 @@ import pytest
 
 from processing import gtfs_snapshots
 from tests.gold_fixtures import (
-    DAYS, SNAP_A, SNAP_B, at_8, run_dbt, write_reference, write_silver,
+    DAYS, SNAP_A, SNAP_B, at_8, is_departure, run_dbt, write_reference, write_silver,
 )
 
 D24, D26, D30, D01, D02 = (date(2026, 11, 24), date(2026, 11, 26), date(2026, 11, 30),
@@ -76,7 +76,7 @@ def test_a_complete_day_no_snapshot_covers_fails_the_build(tmp_path):
 
 def test_one_row_per_silver_arrival_on_complete_days(built):
     arrivals = rows(built, "station_arrivals")
-    expected = {d: sum(len(stops) for *_, stops in trips)
+    expected = {d: sum(not is_departure(s) for *_, stops in trips for s in stops)
                 for d, (complete, trips) in DAYS.items() if complete}
     got = {}
     for r in arrivals:
@@ -126,9 +126,11 @@ def test_each_trip_gets_the_one_pattern_that_fits_its_stations(built):
         "x3": ("Green-X-1-0", None), "x4": ("Green-X-1-0", None),
         "x5": ("Green-X-1-0", None), "x6": ("Green-X-1-0", None), "x7": ("Green-X-1-0", None),
         "x8": ("Green-X-1-0", None), "x9": ("Green-X-1-0", None),
+        "n8": ("Red-3-1", None), "ADDED-n9": (None, "trunk_only"),   # ADDED-n9 only reaches Alpha
     }
     off = [(r["vehicle_id"], r["stop_id"]) for r in arrivals if not r["on_branch"]]
-    assert sorted(off) == [("v12", "c0"), ("v12", "d0"), ("v5", "a1"), ("v5", "b0"), ("v7", "g0")]
+    assert sorted(off) == [("v12", "c0"), ("v12", "d0"), ("v20", "a1"),
+                           ("v5", "a1"), ("v5", "b0"), ("v7", "g0")]
 
 
 # headways
@@ -205,7 +207,7 @@ def test_every_dropped_coupled_pair_is_checked_for_persistence(built):
 
 # segment_travel_times
 
-def test_segments_join_consecutive_pattern_stations_on_one_trip(built):
+def test_segments_join_consecutive_pattern_stations_of_one_vehicle(built):
     got = {(r["vehicle_id"], r["from_station"], r["to_station"]): r["travel_s"]
            for r in rows(built, "segment_travel_times") if r["service_date"] == D30}
     assert got == {
@@ -219,7 +221,21 @@ def test_segments_join_consecutive_pattern_stations_on_one_trip(built):
         ("v10", "place-g", "place-h"): 300, ("v11", "place-g", "place-h"): 394,
         ("v13", "place-g", "place-h"): 300, ("v14", "place-g", "place-h"): 303,
         ("v15", "place-g", "place-h"): 300,
+        # v17 changes trip between Gee and Aitch with no departure: not a segment.
+        # v20 changes trip at Beta and silver saw it depart: linked.
+        ("v20", "place-d", "place-b"): 180, ("v20", "place-b", "place-a"): 120,
     }
+
+
+def test_a_trip_change_with_a_departure_in_between_links_the_segment(built):
+    segs = {(r["vehicle_id"], r["from_station"]): r
+            for r in rows(built, "segment_travel_times") if r["service_date"] == D30}
+    seg = segs[("v20", "place-b")]
+    assert (seg["trip_id"], seg["to_trip_id"], seg["linked_by_departure"]) == ("n8", "ADDED-n9", True)
+    assert (seg["from_trip_start"], seg["from_pattern_origin"], seg["in_baseline"]) == (False, False, True)
+    assert seg["from_arrival_time"] == T0 + timedelta(seconds=2580)   # arrival to arrival
+    assert not any(r["linked_by_departure"] for k, r in segs.items() if k != ("v20", "place-b"))
+    assert ("v17", "place-g") not in segs
 
 
 def test_a_segment_through_an_inferred_arrival_says_so(built):
@@ -245,14 +261,17 @@ def test_only_segments_from_a_pattern_origin_leave_the_baseline_as_starts(built)
     segs = {(r["service_date"], r["vehicle_id"], r["from_station"]): r
             for r in rows(built, "segment_travel_times")}
     flags = ("from_trip_start", "from_pattern_origin", "in_baseline")
-    # Alpha and Gee are the first stations of their patterns
+    # Alpha and Gee are the first stations of their direction 0 patterns
     assert tuple(segs[(D30, "v1", "place-a")][f] for f in flags) == (True, True, False)
     assert tuple(segs[(D30, "v8", "place-g")][f] for f in flags) == (True, True, False)
     assert tuple(segs[(D30, "v1", "place-b")][f] for f in flags) == (False, False, True)
     # v26 starts its trip at Beta, one station out: a running segment
     assert tuple(segs[(D01, "v26", "place-b")][f] for f in flags) == (True, False, True)
-    assert not any(r["from_pattern_origin"] for r in segs.values()
-                   if r["from_station"] not in ("place-a", "place-g"))
+    # Delta is the first station of Red-3-1
+    assert {(r["route_id"], r["direction_id"], r["from_station"])
+            for r in segs.values() if r["from_pattern_origin"]} == {
+        ("Red", 0, "place-a"), ("Green-X", 0, "place-g"), ("Red", 1, "place-d"),
+    }
 
 
 
@@ -289,11 +308,14 @@ def test_segment_baseline_leaves_out_origins_and_coupled_duplicates(built):
         ("Red", "place-b", "place-d", 8): (2, 1, 180, 180),
         ("Red", "place-b", "place-c", 32): (4, 2, 180, 182.5),
         ("Red", "place-b", "place-d", 32): (1, 1, 190, 190),   # v26's trip start
+        ("Red", "place-b", "place-a", 8): (1, 1, 120, 120),    # v20, linked at Beta
     }
     c = cells[("Red", "place-b", "place-c", 8)]
     assert (c["from_station_name"], c["to_station_name"], c["n_inferred"]) == ("Beta", "Gamma", 1)
-    assert {k: r["n_trip_start"] for k, r in cells.items() if r["n_trip_start"]} == {
-        ("Red", "place-b", "place-d", 32): 1,
+    assert {k: (r["n_linked"], r["n_trip_start"]) for k, r in cells.items()
+            if r["n_linked"] or r["n_trip_start"]} == {
+        ("Red", "place-b", "place-d", 32): (0, 1),
+        ("Red", "place-b", "place-a", 8): (1, 0),
     }
 
 
@@ -303,15 +325,16 @@ def test_gold_quality_counts_every_cause(built):
     main = {k: v for k, v in q[D30].items()
             if k not in ("service_date", "complete", "snapshot_id", "baseline_status", "modified_routes")}
     assert main == {
-        "arrivals": 37, "arrivals_inferred": 1, "arrivals_no_station": 0,
-        "arrivals_repeat": 1, "arrivals_trunk_only": 2, "arrivals_conflict": 2,
+        "arrivals": 40, "arrivals_inferred": 1, "arrivals_no_station": 0,
+        "arrivals_repeat": 1, "arrivals_trunk_only": 3, "arrivals_conflict": 2,
         "arrivals_off_pattern": 1, "arrivals_off_branch": 0,
-        "headway_arrivals": 31, "headway_groups": 8,
+        "headway_arrivals": 33, "headway_groups": 10,
         "coupled_dropped": 6, "coupled_not_persistent": 2,
         "headways": 17, "headways_spans_excluded": 5, "headways_in_baseline": 12,
-        "pairs_same_trip": 18, "pairs_not_adjacent": 2, "pairs_trip_changed_adjacent": 1,
-        "segments": 16, "segments_coupled_duplicate": 3, "segments_from_pattern_origin": 12,
-        "segments_from_trip_start": 12, "segments_in_baseline": 4,
+        "pairs_same_trip": 19, "pairs_not_adjacent": 2, "pairs_trip_changed_adjacent": 2,
+        "pairs_linked_by_departure": 1,
+        "segments": 18, "segments_linked_by_departure": 1, "segments_coupled_duplicate": 3,
+        "segments_from_pattern_origin": 13, "segments_from_trip_start": 13, "segments_in_baseline": 5,
     }
     assert [(q[d]["headways"], q[d]["headways_in_baseline"]) for d in (D24, D26, D01, D02)] == [
         (3, 3), (3, 0), (5, 3), (0, 0),   # holiday: none; 12-01: Red only

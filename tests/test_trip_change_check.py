@@ -45,30 +45,32 @@ def test_old_segments_follow_gold_before_the_branch(built):
                    count(*) filter (where in_baseline) from old_segments group by 1 order by 1""").fetchall()
     assert got == [
         (date(2026, 11, 24), 4, 2, 2), (date(2026, 11, 26), 4, 2, 0),   # holiday
-        (D30, 16, 12, 4), (date(2026, 12, 1), 7, 5, 2),                 # Green-X modified on 12-01
+        (D30, 17, 13, 4), (date(2026, 12, 1), 7, 5, 2),                 # Green-X modified on 12-01
     ]
 
 
-def test_a_trip_change_with_no_departure_and_no_break_is_other(built):
+def test_trip_changed_pairs_are_split_by_the_departure_between_them(built):
     p = tcc.trip_changed_pairs(con(built))
-    # v17 on 11-30: Gee on x8, Aitch on x9, and silver has no departure between
-    assert (p["pairs"], p["linked"], p["at_origin"]) == (1, 0, 1)
-    assert p["by_departure"] == {"none_other": (1, 0)}
-    assert p["longest"] is None
+    # v17 on 11-30: Gee on x8, Aitch on x9, and silver has no departure between.
+    # v20: Beta on n8, departs Beta on ADDED-n9 and reaches Alpha on it.
+    assert (p["pairs"], p["linked"], p["at_origin"], p["linked_at_origin"]) == (2, 1, 1, 0)
+    assert (p["from_added_only"], p["to_added_only"], p["both_added"], p["scheduled"]) == (0, 1, 0, 1)
+    assert p["by_departure"] == {"none_other": (1, 0), "to_trip": (1, 1)}
+    assert p["longest"] == (D30, "Red", "v20", "Beta", "Alpha", "n8", "ADDED-n9", 120.0)
 
 
 def test_a_trip_change_break_between_the_two_arrivals_is_named(built):
     inside = tcc.trip_changed_pairs(con(built, [a_break(D30, "v17", 2700)]))
-    assert inside["by_departure"] == {"none_break": (1, 0)}
+    assert inside["by_departure"] == {"none_break": (1, 0), "to_trip": (1, 1)}
     after = tcc.trip_changed_pairs(con(built, [a_break(D30, "v17", 2900)]))   # after Aitch
-    assert after["by_departure"] == {"none_other": (1, 0)}
+    assert after["by_departure"] == {"none_other": (1, 0), "to_trip": (1, 1)}
 
 
 def test_trip_starts_are_split_by_pattern_origin(built):
     s = tcc.trip_starts(con(built))
     # (n, ADDED, coupled): v9, v11 and v14 are coupled duplicates at Gee;
     # v26 starts at Beta on 12-01, one station out
-    assert s["starts"] == {True: (20, 0, 3), False: (1, 0, 0)}
+    assert s["starts"] == {True: (21, 0, 3), False: (1, 0, 0)}
     # Beta to Delta's mid-trip runs (v3 and v4 on 11-30) have a median of 180 s; v26 took 190
     assert s["excess"] == {False: (1, 1, 10.0, 10.0, 0, 0)}
     assert s["origin_not_start"] == [] and s["no_mid"] == [] and s["holding"] == []
@@ -76,15 +78,18 @@ def test_trip_starts_are_split_by_pattern_origin(built):
 
 def test_both_changes_compare_the_baseline_samples(built):
     b = tcc.both_changes(con(built))
-    # the pattern rule brings in v26's start; nothing in the fixture is linked yet
-    assert b["sizes"] == {"now": (8, 3, 2), "pattern": (9, 4, 2), "both": (9, 4, 2)}
+    # the pattern rule brings in v26's start, the link v20's Beta to Alpha
+    assert b["sizes"] == {"now": (8, 3, 2), "pattern": (9, 4, 2), "both": (10, 5, 3)}
     assert (b["lost"], b["shared"], b["moved_10"]) == (0, 3, 0)
+    assert b["new_segments"] == [("Red", 1, "Beta", "Alpha", 1)] and b["dropped_segments"] == []
 
 
 def test_added_share_counts_arrivals_on_complete_days(built):
     data, _ = built
     a = tcc.added_share(con(built), data / "silver" / "stop_events_quality")
-    assert (a["arrivals"], a["added"], a["lines"]) == (61, 0, [])   # 6 + 6 + 37 + 12
+    assert (a["arrivals"], a["added"]) == (64, 1)   # 6 + 6 + 40 + 12; v20's Alpha arrival on ADDED-n9
+    assert a["lines"] == [{"line": "Red", "trip_ids": 1, "arrivals": 1, "median": 1.0,
+                           "one_arrival": 1, "line_arrivals": 43}]
 
 
 def test_the_report_renders_every_section(built):

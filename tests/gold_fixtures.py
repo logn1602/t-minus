@@ -42,9 +42,11 @@ def at_8(d):
 
 
 # A trip: (vehicle, route, direction, trip, [(stop_id, seconds after 08:00), ...]).
-# A stop given as (stop_id, prev_s, event_s, "inferred") is an inferred arrival.
+# A stop given as (stop_id, prev_s, event_s, "inferred") is an inferred arrival,
+# and one given as (stop_id, "departure", event_s) is a departure on that trip.
 MAIN = [
-    ("v1", "Red", 0, "t1", [("a1", 0), ("b0", 120), ("b1", 150), ("c0", 300)]),   # b1: berth repeat
+    ("v1", "Red", 0, "t1", [("a1", 0), ("a1", "departure", 30),                 # same trip: not used
+                            ("b0", 120), ("b1", 150), ("c0", 300)]),             # b1: berth repeat
     ("v3", "Red", 0, "t3", [("a1", 300), ("b0", 420), ("d0", 600)]),
     ("v5", "Red", 0, "t5", [("a1", 450), ("b0", 570)]),                           # trunk only
     ("v2", "Red", 0, "t2", [("a1", 600), ("b0", 720, 760, "inferred"), ("c0", 900)]),
@@ -62,6 +64,8 @@ MAIN = [
     ("v16", "Green-X", 0, "x7", [("g0", 1905)]),                                  # coupled, nothing to check
     ("v17", "Green-X", 0, "x8", [("g0", 2500)]),                                  # new trip_id at the
     ("v17", "Green-X", 0, "x9", [("h0", 2800)]),                                  # next station
+    ("v20", "Red", 1, "n8", [("d1", 2400), ("b1", 2580)]),                        # new trip_id at Beta,
+    ("v20", "Red", 1, "ADDED-n9", [("b1", "departure", 2620), ("a1", 2700)]),     # then departs on it
 ]
 
 DAYS = {
@@ -94,19 +98,27 @@ CALENDAR_A = """
     """
 
 
+def is_departure(stop):
+    return len(stop) == 3 and stop[1] == "departure"
+
+
 def _silver_rows(day, trips):
     t0, rows, seq = at_8(day), [], 0
     for vehicle, route, direction, trip, stops in trips:
         for i, stop in enumerate(stops):
             seq += 1
+            event_type, inferred = "arrival", False
             if len(stop) == 4:
                 stop_id, prev_s, event_s, _ = stop
                 inferred = True
+            elif is_departure(stop):
+                stop_id, event_type, event_s = stop
+                prev_s = event_s - 10
             else:
-                (stop_id, event_s), inferred = stop, False
+                stop_id, event_s = stop
                 prev_s = event_s - 10
             rows.append({
-                "service_date": day, "event_type": "arrival", "vehicle_id": vehicle,
+                "service_date": day, "event_type": event_type, "vehicle_id": vehicle,
                 "route_id": route, "direction_id": direction, "trip_id": trip,
                 "stop_id": stop_id, "stop_sequence": i + 1, "visit_index": 0,
                 "event_time": t0 + timedelta(seconds=event_s),
@@ -114,10 +126,6 @@ def _silver_rows(day, trips):
                 "received_at": t0 + timedelta(seconds=event_s + 1),
                 "conn": "aaaaaaaa", "seq": seq,
             })
-    # A departure, which gold must ignore.
-    first = rows[0]
-    rows.append(dict(first, event_type="departure", seq=seq + 1,
-                     event_time=first["event_time"] + timedelta(seconds=30)))
     return rows
 
 

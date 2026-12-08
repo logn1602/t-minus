@@ -125,7 +125,7 @@ models:
         data_tests: [not_null]
 
   - name: segment_travel_times
-    description: Arrival to arrival between consecutive pattern stations on one vehicle's trip (ADR 0003).
+    description: Arrival to arrival between consecutive pattern stations on one vehicle, same trip or linked by a departure (ADR 0003).
     data_tests:
       - unique_combination:
           arguments:
@@ -136,6 +136,10 @@ models:
       - name: from_station
         data_tests: [not_null]
       - name: to_station
+        data_tests: [not_null]
+      - name: to_trip_id
+        data_tests: [not_null]
+      - name: linked_by_departure
         data_tests: [not_null]
       - name: travel_s
         data_tests: [not_null, positive]
