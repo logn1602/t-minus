@@ -19,6 +19,11 @@ silver, stations and patterns from the reference tables. Chain breaks come
 from replaying bronze through a VehicleTracker that logs every trip_change
 break (ADR 0001, rule 7).
 
+The last two sections measure the thresholds that branch adds, on segments
+rebuilt the same way with its link (a trip-changed pair with a departure
+between the two arrivals is a segment too): the hold check for trip starts
+away from a pattern origin, and the upper bound on a segment's duration.
+
 Read-only: nothing under data/ is written.
 """
 
@@ -26,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 import time
 from datetime import date
@@ -42,6 +48,18 @@ TURNAROUNDS = ("Medford/Tufts", "Cleveland Circle", "Boston College")
 # A from station is listed as a holding point when at least this many trip
 # starts there run more than 120 s over the segment's mid-trip median.
 HOLDING_MIN_OVER_120 = 5
+
+# The thresholds gold uses from branch gold-trip-starts on, as in
+# gold/dbt_project.yml (the tests check they are the same).
+MAX_SEGMENT_S = 3600
+HOLD_EXCESS_S = 40
+HOLD_MIN_STARTS = 20
+HOLD_MIN_MID = 20
+# Bootstrap draws per station pair for the noise of the hold check.
+BOOTSTRAP_DRAWS = 1000
+# Segments away from an origin from this long up to MAX_SEGMENT_S are listed
+# with their overtaking count.
+LONG_RUN_S = 1200
 
 BREAK_SCHEMA = pa.schema([
     ("service_date", pa.date32()), ("vehicle_id", pa.string()),
@@ -272,7 +290,88 @@ create view breaks_k as
         coalesce(old_route = new_route and old_direction = new_direction, false) as same_line,
         new_arrival <> 'emitted' as no_arrival
     from breaks;
+
+-- The segments as on branch gold-trip-starts: on one trip, or a trip change
+-- with a departure between the two arrivals.
+create table runs as
+    select p.*, coalesce(c.linked, false) as linked
+    from pairs as p
+    left join changed_linked as c
+        on c.service_date = p.service_date
+        and c.vehicle_id = p.vehicle_id
+        and c.trip_id = p.trip_id
+        and c.stop_id = p.stop_id
+        and c.visit_index = p.visit_index
+    where p.same_trip or coalesce(c.linked, false);
 """
+
+# The hold check on the runs table.
+HOLD_SETUP = """
+-- The pool: baseline days and routes, no coupled duplicates, nothing over
+-- the duration bound. Starts are trip starts away from a pattern origin,
+-- linked or not; mid-trip runs are on one trip and not the first of it.
+-- excess is travel_s minus the median of the pair's mid-trip runs in the
+-- same hour of week, null when that hour has none.
+create or replace table hold_runs as
+    with pool as (
+        select *,
+            not prev_same_trip and not at_origin as is_start,
+            prev_same_trip and same_trip as is_mid
+        from runs
+        where day_in_baseline and not coupled and travel_s <= {max_s}
+    ),
+
+    cells as (
+        select route_id, direction_id, from_station, to_station, hour_of_week,
+            median(travel_s) as mid_median
+        from pool where is_mid
+        group by all
+    )
+
+    select p.*, p.travel_s - c.mid_median as excess
+    from pool as p
+    left join cells as c using (route_id, direction_id, from_station, to_station, hour_of_week);
+
+-- One row per station pair with starts in the pool. diff compares the p90
+-- of hour-matched excess of starts with that of mid-trip runs; raw_diff the
+-- p90 of travel_s itself.
+create or replace table hold_pairs as
+    with g as (
+        select route_id, direction_id, from_station, to_station,
+            max(from_station_name) as from_name, max(to_station_name) as to_name,
+            count(*) filter (where is_start) as n_starts,
+            count(*) filter (where is_start and same_trip) as n_starts_same,
+            count(excess) filter (where is_start) as n_matched,
+            count(excess) filter (where is_start and same_trip) as n_matched_same,
+            count(*) filter (where is_mid) as n_mid,
+            quantile_cont(travel_s, 0.9) filter (where is_start)
+                - quantile_cont(travel_s, 0.9) filter (where is_mid) as raw_diff,
+            quantile_cont(excess, 0.9) filter (where is_start)
+                - quantile_cont(excess, 0.9) filter (where is_mid) as diff,
+            quantile_cont(excess, 0.9) filter (where is_start and same_trip)
+                - quantile_cont(excess, 0.9) filter (where is_mid) as diff_same,
+            quantile_cont(excess, 0.9) filter (where is_mid) as mid_x90
+        from hold_runs
+        group by route_id, direction_id, from_station, to_station
+        having count(*) filter (where is_start) > 0
+    )
+
+    select *,
+        case
+            when n_mid < {min_mid} then 'too_few_mid_trip'
+            when n_matched < {min_starts} then 'too_few_starts'
+            when diff > {excess_s} then 'held'
+            else 'normal'
+        end as status
+    from g;
+"""
+
+HOLD_PAIR_COLUMNS = (
+    "route_id", "direction_id", "from_station", "to_station", "from_name", "to_name",
+    "n_starts", "n_starts_same", "n_matched", "n_matched_same", "n_mid",
+    "raw_diff", "diff", "diff_same", "mid_x90", "status",
+)
+HOLD_STATUSES = ("held", "normal", "too_few_starts", "too_few_mid_trip")
 
 DEPARTURE_LABELS = {
     "to_trip": "carries the to-arrival's trip_id",
@@ -538,6 +637,117 @@ def both_changes(con) -> dict:
     }
 
 
+def _quantile(values, q: float) -> float:
+    """quantile_cont: linear between the two nearest ranks."""
+    s = sorted(values)
+    pos = (len(s) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (s[hi] - s[lo]) * (pos - lo)
+
+
+def _bootstrap(mid_excess: list[float], n: int, mid_x90: float, seed: str,
+               draws: int = BOOTSTRAP_DRAWS) -> tuple[float, float]:
+    """The noise of diff when starts run like mid-trip runs: the p90 of n
+    mid-trip excesses drawn with replacement, minus the mid-trip p90, over
+    `draws` draws. Returns its 95th and 99th percentiles. Seeded by the pair,
+    so a rerun gives the same numbers."""
+    rng = random.Random(seed)
+    null = [_quantile(rng.choices(mid_excess, k=n), 0.9) - mid_x90 for _ in range(draws)]
+    return _quantile(null, 0.95), _quantile(null, 0.99)
+
+
+def hold_check(con, min_starts: int = HOLD_MIN_STARTS, min_mid: int = HOLD_MIN_MID,
+               excess_s: float = HOLD_EXCESS_S, draws: int = BOOTSTRAP_DRAWS) -> dict:
+    """The hold rule for trip starts away from a pattern origin, per station
+    pair: which pairs it holds, how close the others come, and the noise."""
+    con.execute(HOLD_SETUP.format(max_s=MAX_SEGMENT_S, min_starts=min_starts,
+                                  min_mid=min_mid, excess_s=excess_s))
+    pairs = [dict(zip(HOLD_PAIR_COLUMNS, r)) for r in _all(con, f"""
+        select {', '.join(HOLD_PAIR_COLUMNS)} from hold_pairs
+        order by diff desc nulls last, route_id, direction_id, from_station, to_station""")]
+    mids = {tuple(r[:4]): r[4] for r in _all(con, """
+        select route_id, direction_id, from_station, to_station, list(excess order by excess)
+        from hold_runs where is_mid group by all""")}
+    checked = [p for p in pairs if p["status"] in ("held", "normal")]
+    for p in checked:
+        key = (p["route_id"], p["direction_id"], p["from_station"], p["to_station"])
+        p["null_p95"], p["null_p99"] = _bootstrap(
+            mids[key], p["n_matched"], p["mid_x90"], "/".join(map(str, key)), draws)
+    by_status = {}
+    for s in HOLD_STATUSES:
+        group = [p for p in pairs if p["status"] == s]
+        by_status[s] = (len(group), sum(p["n_starts"] for p in group),
+                        sum(p["n_matched"] for p in group))
+
+    def gap(key):
+        held = [p[key] for p in checked if p["status"] == "held" and p[key] is not None]
+        normal = [p[key] for p in checked if p["status"] == "normal" and p[key] is not None]
+        return (min(held) if held else None, max(normal) if normal else None)
+
+    # Unchecked starts, against the pair's mid-trip median over all hours:
+    # few of them have a mid-trip median in their own hour.
+    unchecked = """
+        with m as (
+            select route_id, direction_id, from_station, to_station, median(travel_s) as med
+            from hold_runs where is_mid
+            group by all
+        )
+        select {cols}
+        from hold_runs as r
+        join hold_pairs as p using (route_id, direction_id, from_station, to_station)
+        left join m using (route_id, direction_id, from_station, to_station)
+        where r.is_start and p.status in ('too_few_starts', 'too_few_mid_trip') {extra}"""
+    few = _one(con, unchecked.format(extra="and p.n_mid > 0", cols="""
+        count(distinct (r.route_id, r.direction_id, r.from_station, r.to_station)), count(*),
+        quantile_cont(r.travel_s - m.med, 0.5), quantile_cont(r.travel_s - m.med, 0.9),
+        count(*) filter (where r.travel_s - m.med > 120),
+        count(*) filter (where r.travel_s - m.med > 300)"""))
+    few_over_300 = _all(con, unchecked.format(extra="and r.travel_s - m.med > 300", cols="""
+        r.route_id, r.direction_id, r.from_station_name, r.to_station_name, r.service_date,
+        r.vehicle_id, r.travel_s, r.travel_s - m.med, p.n_starts, p.status""")
+        + " order by 8 desc, 5, 6")
+    return {
+        "pairs": pairs, "checked": checked, "by_status": by_status,
+        "gap": gap("diff"), "gap_same": gap("diff_same"),
+        "noisy_held": [p for p in checked if p["status"] == "held" and p["diff"] <= p["null_p99"]],
+        "few": few, "few_over_300": few_over_300,
+        "no_mid": [p for p in pairs if p["n_mid"] == 0],
+        "min_starts": min_starts, "min_mid": min_mid, "excess_s": excess_s, "draws": draws,
+    }
+
+
+def duration_tail(con) -> dict:
+    """The upper bound on a segment's duration, and the overtaking check on
+    every segment past it and on the long ones away from an origin."""
+    same_trip_max = _one(con, "select max(travel_s) from runs where same_trip")[0]
+    below, above = _one(con, f"""
+        select max(travel_s) filter (where travel_s <= {MAX_SEGMENT_S}),
+            min(travel_s) filter (where travel_s > {MAX_SEGMENT_S})
+        from runs where not at_origin""")
+    listed = _all(con, f"""
+        select r.route_id, r.direction_id, r.from_station_name, r.to_station_name,
+            r.service_date, r.vehicle_id, r.travel_s, r.at_origin, r.linked,
+            (select count(*) from runs as o
+             where o.service_date = r.service_date
+                and o.route_id = r.route_id
+                and o.direction_id = r.direction_id
+                and o.from_station = r.from_station
+                and o.to_station = r.to_station
+                and o.vehicle_id <> r.vehicle_id
+                and not o.coupled
+                and o.arrival_time > r.arrival_time
+                and o.next_arrival_time < r.next_arrival_time) as overtaken_by
+        from runs as r
+        where r.travel_s > {MAX_SEGMENT_S} or (r.travel_s >= {LONG_RUN_S} and not r.at_origin)
+        order by r.travel_s desc, r.service_date, r.vehicle_id""")
+    return {
+        "same_trip_max": same_trip_max, "longest_below": below, "shortest_above": above,
+        "over": [r for r in listed if r[6] > MAX_SEGMENT_S],
+        "long": [r for r in listed if r[6] <= MAX_SEGMENT_S],
+    }
+
+
 # ---------------------------------------------------------------- report
 
 def _n(x) -> str:
@@ -555,10 +765,10 @@ def _s(x, sign: bool = True) -> str:
     """Seconds: whole numbers without decimals, a sign on excesses."""
     if x is None:
         return ""
-    x = float(x)
+    x = round(float(x), 1)
     if x == 0:
         return "0"
-    text = f"{x:.0f}" if x == round(x) else f"{x:.1f}"
+    text = f"{x:,.0f}" if x == round(x) else f"{x:,.1f}"
     return f"+{text}" if sign and x > 0 else text
 
 
@@ -718,8 +928,91 @@ def render(r: dict) -> str:
                          for route, d, f, t, k in c["new_segments"]) or "none") + ".",
             "Segments that lose it: "
             + (", ".join(f"{f} to {t} ({_direction(route, d)}, {_n(k)})"
-                         for route, d, f, t, k in c["dropped_segments"]) or "none") + "."]
-    return "\n".join(out) + "\n"
+                         for route, d, f, t, k in c["dropped_segments"]) or "none") + ".", ""]
+
+    out += _render_holds(r["holds"]) + _render_duration(r["duration"])
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def _render_holds(h: dict) -> list[str]:
+    out = ["## Holds at trip starts, per station pair", "",
+           "Segments on one trip or linked by a departure, on baseline days, not coupled "
+           f"duplicates and not over {_n(MAX_SEGMENT_S)} s. A trip start is the first arrival of "
+           "a trip away from a pattern origin, linked or not; a mid-trip run is on one trip and "
+           "not the first of it. A run's excess is its travel_s minus the median of the pair's "
+           "mid-trip runs in the same hour of week, so only hour-matched starts have one. "
+           f"A pair is held when the p90 of its starts' excess is more than {_s(h['excess_s'], sign=False)} s "
+           "over the p90 of its mid-trip runs' excess, given at least "
+           f"{_n(h['min_starts'])} hour-matched starts and {_n(h['min_mid'])} mid-trip runs.", ""]
+    labels = {"held": "held", "normal": "normal", "too_few_starts": "too few hour-matched starts",
+              "too_few_mid_trip": "too few mid-trip runs"}
+    out += _table(["status", "pairs", "starts", "hour-matched starts"],
+                  [(labels[s], *(_n(x) for x in h["by_status"][s])) for s in HOLD_STATUSES])
+    out += ["", f"The pairs checked. Noise: the same p90 difference for as many mid-trip runs, "
+            f"drawn with replacement, as the pair has hour-matched starts ({_n(h['draws'])} draws, "
+            "seeded by the pair), at its 95th and 99th percentiles.", ""]
+    out += _table(["route", "direction", "from", "to", "starts (same trip)", "hour-matched (same trip)",
+                   "mid-trip runs", "raw p90 diff, s", "excess p90 diff, s (same-trip starts)",
+                   "noise p95, s", "noise p99, s", "status"],
+                  [(p["route_id"], p["direction_id"], p["from_name"], p["to_name"],
+                    f"{_n(p['n_starts'])} ({_n(p['n_starts_same'])})",
+                    f"{_n(p['n_matched'])} ({_n(p['n_matched_same'])})", _n(p["n_mid"]),
+                    _s(p["raw_diff"]), f"{_s(p['diff'])} ({_s(p['diff_same'])})",
+                    _s(p["null_p95"]), _s(p["null_p99"]), p["status"]) for p in h["checked"]])
+    (held, normal), (held_same, normal_same) = h["gap"], h["gap_same"]
+    out += ["",
+            f"- Lowest held pair {_s(held)} s, highest normal pair {_s(normal)} s; with same-trip "
+            f"starts only, {_s(held_same)} s and {_s(normal_same)} s.",
+            "- Held pairs inside their own noise (diff at or below the noise p99): "
+            + (", ".join(f"{p['from_name']} to {p['to_name']} ({_direction(p['route_id'], p['direction_id'])}, "
+                         f"n {_n(p['n_matched'])}, {_s(p['diff'])} s against {_s(p['null_p99'])} s)"
+                         for p in h["noisy_held"]) or "none") + "."]
+    pairs, n, x50, x90, o120, o300 = h["few"]
+    out += [f"- Unchecked starts at pairs with some mid-trip runs, against the pair's mid-trip "
+            f"median over all hours: {_n(n)} at {_n(pairs)} pairs, excess p50 {_s(x50)} s, "
+            f"p90 {_s(x90)} s, {_n(o120)} over +120 s and {_n(o300)} over +300 s."]
+    out += [f"  - {f} to {t} ({_direction(route, d)}) on {day}, {vehicle}: {_n(round(s))} s, "
+            f"{_s(x)} s ({_n(k)} starts, {status})"
+            for route, d, f, t, day, vehicle, s, x, k, status in h["few_over_300"]]
+    no_mid = h["no_mid"]
+    out += [f"- Pairs with no mid-trip runs at all: {_n(len(no_mid))}, with "
+            f"{_n(sum(p['n_starts'] for p in no_mid))} starts."]
+    out += [f"  - {p['from_name']} to {p['to_name']} ({_direction(p['route_id'], p['direction_id'])}): "
+            f"{_n(p['n_starts'])}" for p in no_mid]
+    out.append("")
+    return out
+
+
+def _render_duration(d: dict) -> list[str]:
+    def rows(listed, origin):
+        return [(route, direction, f, t, day, vehicle, _n(round(s)),
+                 *(("yes" if at_origin else "no",) if origin else ()),
+                 "yes" if linked else "no", _n(k))
+                for route, direction, f, t, day, vehicle, s, at_origin, linked, k in listed]
+
+    over, long = d["over"], d["long"]
+    below, above = d["longest_below"], d["shortest_above"]
+    out = ["## Duration bound", "",
+           f"Segments on one trip or linked by a departure, coupled duplicates included. A segment "
+           f"over {_n(MAX_SEGMENT_S)} s is implausible. It is overtaken when another vehicle, not "
+           "a coupled duplicate, runs the same pair on the same day with a later from arrival "
+           "and an earlier to arrival.", "",
+           f"- Segments on one trip take at most {_n(round(d['same_trip_max'] or 0))} s.",
+           f"- Away from a pattern origin, the longest segment up to the bound takes "
+           + (f"{_n(round(below))} s" if below is not None else "none")
+           + " and the shortest over it "
+           + (f"{_n(round(above))} s" if above is not None else "none") + "."
+           + (f" The bound is {MAX_SEGMENT_S / below:.1f} times the longest one below it." if below else ""),
+           f"- {_n(sum(1 for r in over if r[-1] > 0))} of the {_n(len(over))} segments over the "
+           "bound are overtaken.", ""]
+    out += _table(["route", "direction", "from", "to", "day", "vehicle", "travel, s",
+                   "from an origin", "linked", "overtaken by"], rows(over, True))
+    out += ["", f"Segments away from a pattern origin from {_n(LONG_RUN_S)} s up to the bound: "
+            f"{_n(len(long))}, {_n(sum(1 for r in long if r[-1] > 0))} of them overtaken.", ""]
+    out += _table(["route", "direction", "from", "to", "day", "vehicle", "travel, s", "linked",
+                   "overtaken by"], rows(long, False))
+    out.append("")
+    return out
 
 
 def report(data: Path, gold: Path, bronze: Path, log=None) -> str:
@@ -732,6 +1025,8 @@ def report(data: Path, gold: Path, bronze: Path, log=None) -> str:
         "starts": trip_starts(con),
         "breaks": chain_breaks(con, same),
         "both": both_changes(con),
+        "holds": hold_check(con),
+        "duration": duration_tail(con),
     })
 
 

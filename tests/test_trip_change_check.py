@@ -4,12 +4,14 @@ and its bronze replay on a small hand-written run."""
 import json
 from datetime import date, timedelta
 
+import duckdb
 import pytest
+import yaml
 
 from processing.build_silver import build_day
 from scripts import trip_change_check as tcc
 from tests.bronze_fixtures import MON, Feed, write_part
-from tests.gold_fixtures import at_8, run_dbt, write_reference, write_silver
+from tests.gold_fixtures import GOLD_PROJECT, at_8, run_dbt, write_reference, write_silver
 
 D30 = date(2026, 11, 30)
 
@@ -93,6 +95,51 @@ def test_added_share_counts_arrivals_on_complete_days(built):
                            "one_arrival": 2, "line_arrivals": 46}]
 
 
+def test_the_thresholds_are_the_ones_gold_uses():
+    gold_vars = yaml.safe_load((GOLD_PROJECT / "dbt_project.yml").read_text())["vars"]
+    assert gold_vars["max_segment_s"] == tcc.MAX_SEGMENT_S
+
+
+def test_the_hold_check_needs_enough_runs_on_both_sides(built):
+    # The one trip start away from an origin: v26 at Beta on 12-01, against
+    # two mid-trip runs of Beta to Delta (v3 and v4, 11-30, another hour).
+    c = con(built)
+    h = tcc.hold_check(c)
+    assert [(p["route_id"], p["direction_id"], p["from_station"], p["to_station"], p["n_starts"],
+             p["n_starts_same"], p["n_matched"], p["n_mid"], p["status"]) for p in h["pairs"]] == [
+        ("Red", 0, "place-b", "place-d", 1, 1, 0, 2, "too_few_mid_trip"),
+    ]
+    assert h["checked"] == [] and h["no_mid"] == [] and h["few_over_300"] == []
+    assert h["by_status"]["too_few_mid_trip"] == (1, 1, 0)
+    assert h["few"] == (1, 1, 10.0, 10.0, 0, 0)   # 190 s against their median of 180
+    assert tcc.hold_check(c, min_starts=1, min_mid=1)["pairs"][0]["status"] == "too_few_starts"
+
+
+def test_quantile_is_duckdbs_quantile_cont():
+    c = duckdb.connect()
+    for values in ([5.0], [3.0, 1.0], [0.0, 10.0, 20.0, 40.0], [float(x * x % 17) for x in range(23)]):
+        for q in (0.0, 0.5, 0.9, 0.95, 1.0):
+            want = c.sql(f"select quantile_cont(x, {q}) from unnest({values}::double[]) as t(x)").fetchone()[0]
+            assert tcc._quantile(values, q) == pytest.approx(want)
+
+
+def test_the_bootstrap_is_seeded_by_the_pair():
+    mid = [float(x) for x in range(40)]
+    x90 = tcc._quantile(mid, 0.9)
+    p95, p99 = tcc._bootstrap(mid, 10, x90, "Red/0/place-b/place-d", draws=200)
+    assert (p95, p99) == tcc._bootstrap(mid, 10, x90, "Red/0/place-b/place-d", draws=200)
+    assert 0 < p95 <= p99 <= max(mid) - x90
+
+
+def test_the_duration_tail_lists_every_segment_over_the_bound(built):
+    d = tcc.duration_tail(con(built))
+    # v11 at Gee, 394 s; away from an origin the longest is 190 s (v2 and v26 on 12-01)
+    assert (d["same_trip_max"], d["longest_below"], d["shortest_above"]) == (394.0, 190.0, 3770.0)
+    # v19 parked at Beta while v20 went by
+    assert d["over"] == [("Red", 1, "Beta", "Alpha", D30, "v19", 3770.0, False, True, 1)]
+    assert d["long"] == []
+
+
 def test_the_report_renders_every_section(built):
     data, gold = built
     c = con(built)
@@ -100,9 +147,11 @@ def test_the_report_renders_every_section(built):
         "added": tcc.added_share(c, data / "silver" / "stop_events_quality"),
         "pairs": tcc.trip_changed_pairs(c), "starts": tcc.trip_starts(c),
         "breaks": tcc.chain_breaks(c, {}), "both": tcc.both_changes(c),
+        "holds": tcc.hold_check(c), "duration": tcc.duration_tail(c),
     })
     for heading in ("## ADDED trips", "## 1. Adjacent pairs", "## 2. Segments kept out",
-                    "## 3. Chain breaks", "## Both changes together"):
+                    "## 3. Chain breaks", "## Both changes together",
+                    "## Holds at trip starts, per station pair", "## Duration bound"):
         assert heading in text
 
 
